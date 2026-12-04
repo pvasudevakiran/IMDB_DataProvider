@@ -25,27 +25,35 @@ import pyodbc
 from loguru import logger
 
 from imdb_service.schema import (
+    AKA_SEQ_START,
     BUILD_SEARCH_SOURCE,
     BUILD_TITLE_DETAILS,
     CREATE_FT_CATALOG,
-    CREATE_SEARCH_FT_INDEX,
-    CREATE_SEARCH_KEY_INDEX,
-    CREATE_SEARCH_TABLE,
-    FILL_SEARCH_TABLE,
     INDEX_SEARCH_SOURCE,
     INGEST_RUNS_DDL,
     LIVE,
     LIVE_TABLES,
-    MERGE_SEARCH_TABLE,
+    MAX_SEQ,
     RETIRED,
-    SEARCH_TABLE,
+    SEARCH_KEYS_EXHAUSTED,
+    SEARCH_SLOTS,
+    SEARCH_SOURCE,
+    SEARCH_SOURCE_COUNTS,
+    SEARCH_STATE_DDL,
+    SEARCH_STATE_TABLE,
     SOURCE_TABLES,
     STAGE,
     VIEWS,
     Col,
     SourceTable,
+    create_search_table_sql,
     create_stage_table_sql,
+    fill_search_table_sql,
     primary_key_sql,
+    search_ft_index_sql,
+    search_key_index_sql,
+    search_table,
+    sync_search_table_sql,
 )
 
 NULL = "\\N"
@@ -375,49 +383,147 @@ def swap_live(conn: pyodbc.Connection) -> None:
     _drop_schema_tables(conn, RETIRED)
 
 
-# --- Full-text search table ----------------------------------------------------------
+# --- Full-text search tables ---------------------------------------------------------
 
-def search_table_ready(conn: pyodbc.Connection) -> bool:
-    """dbo.title_search exists with its full-text index (population may still be running)."""
+# After switching the active slot, the API may keep using the old one for up to a minute
+# (it caches the slot), so the old table is dropped only after this grace period.
+SLOT_SWITCH_GRACE_SEC = 120
+POPULATE_POLL_SEC = 30
+POPULATE_LOG_EVERY_SEC = 600
+# TableFulltextPopulateStatus values that mean "still building": full/incremental population,
+# paused, throttled, recovering, building index, paused for disk space.
+_POPULATING = {1, 2, 3, 4, 6, 7, 8}
+
+
+@dataclass
+class SearchState:
+    active_slot: str | None     # None: no usable search table yet
+    age_hours: int | None       # since the active slot was fully rebuilt
+    building_slot: str | None
+
+
+def search_state(conn: pyodbc.Connection) -> SearchState:
+    _exec(conn, SEARCH_STATE_DDL)
     row = conn.execute(
-        f"SELECT OBJECTPROPERTY(OBJECT_ID(N'{SEARCH_TABLE}', N'U'), 'TableHasActiveFulltextIndex')"
+        f"SELECT active_slot, DATEDIFF(hour, built_at, SYSDATETIME()), building_slot "
+        f"FROM {SEARCH_STATE_TABLE} WHERE id = 1"
+    ).fetchone()
+    active = row[0] if row and row[0] in SEARCH_SLOTS and _has_fulltext_index(conn, row[0]) else None
+    return SearchState(active, row[1] if active else None, row[2] if row else None)
+
+
+def _has_fulltext_index(conn: pyodbc.Connection, slot: str) -> bool:
+    row = conn.execute(
+        "SELECT OBJECTPROPERTY(OBJECT_ID(?, N'U'), 'TableHasActiveFulltextIndex')",
+        f"{LIVE}.{search_table(slot)}",
     ).fetchone()
     return bool(row and row[0] == 1)
 
 
-def sync_search(conn: pyodbc.Connection) -> dict[str, int]:
+def search_table_ready(conn: pyodbc.Connection) -> bool:
+    """A search slot is active (built and fully populated)."""
+    return search_state(conn).active_slot is not None
+
+
+def sync_search(conn: pyodbc.Connection, rebuild_days: int, populate_timeout_hours: float,
+                force_rebuild: bool = False) -> dict[str, int]:
     """
-    Bring dbo.title_search in line with the live tables. First run: build it and start the
-    initial full-text population (runs for hours in the background; the API falls back to
-    LIKE search meanwhile). Later runs: MERGE, so only changed titles are re-indexed.
+    Bring the search table in line with the live tables. Rebuilds into the inactive slot when
+    there is no active slot yet, when the active one is rebuild_days old (ranking order follows
+    the votes at build time), or when forced; otherwise syncs the active slot incrementally.
+    A rebuild waits for the full-text population (hours) before switching the API over.
     """
     _exec(conn, CREATE_FT_CATALOG)
-    _exec(conn, f"DROP TABLE IF EXISTS {STAGE}.title_search_src")
-    _timed(conn, "built search source", BUILD_SEARCH_SOURCE)
-    _timed(conn, "indexed search source", INDEX_SEARCH_SOURCE)
+    state = search_state(conn)
+    rebuild = (force_rebuild or state.active_slot is None
+               or (rebuild_days > 0 and state.age_hours is not None and state.age_hours >= rebuild_days * 24))
+    _exec(conn, f"DROP TABLE IF EXISTS {SEARCH_SOURCE}")
     try:
-        if search_table_ready(conn):
-            t0 = time.perf_counter()
-            cur = conn.cursor()
-            cur.execute(MERGE_SEARCH_TABLE)
-            changes: dict[str, int] = {}
-            while True:
-                if cur.description:
-                    changes.update({str(a).lower(): int(n) for a, n in cur.fetchall()})
-                if not cur.nextset():
-                    break
-            cur.close()
-            logger.info(f"search table merged in {time.perf_counter() - t0:.0f}s: {changes or 'no changes'}")
-            return changes
-        # First build (or a previous first build died before the full-text index existed)
-        _exec(conn, f"DROP TABLE IF EXISTS {SEARCH_TABLE}")
-        _exec(conn, CREATE_SEARCH_TABLE)
-        _timed(conn, "filled search table", FILL_SEARCH_TABLE)
-        _timed(conn, "search key index", CREATE_SEARCH_KEY_INDEX)
-        _exec(conn, CREATE_SEARCH_FT_INDEX)
-        rows = _row_count(conn, LIVE, "title_search") or 0
-        logger.info(f"full-text index created on {SEARCH_TABLE} ({rows:,} titles); "
-                    "initial population runs in the background")
-        return {"insert": rows}
+        _timed(conn, "built search source", BUILD_SEARCH_SOURCE)
+        _timed(conn, "indexed search source", INDEX_SEARCH_SOURCE)
+        if not rebuild:
+            try:
+                return _sync_slot(conn, state.active_slot)
+            except pyodbc.Error as e:
+                if str(SEARCH_KEYS_EXHAUSTED) not in str(e):
+                    raise
+                logger.warning(f"search table ids exhausted in slot {state.active_slot}; rebuilding")
+        return _rebuild_search(conn, state.active_slot, populate_timeout_hours)
     finally:
-        _exec(conn, f"DROP TABLE IF EXISTS {STAGE}.title_search_src")
+        _exec(conn, f"DROP TABLE IF EXISTS {SEARCH_SOURCE}")
+
+
+def _sync_slot(conn: pyodbc.Connection, slot: str) -> dict[str, int]:
+    t0 = time.perf_counter()
+    cur = conn.cursor()
+    cur.execute(sync_search_table_sql(slot))
+    result = None
+    while True:
+        if cur.description:
+            result = cur.fetchone()
+        if not cur.nextset():
+            break
+    cur.close()
+    changes = {"deleted": int(result[0] or 0), "inserted": int(result[1] or 0)} if result else {}
+    logger.info(f"search table {search_table(slot)} synced in {time.perf_counter() - t0:.0f}s: {changes}")
+    return changes
+
+
+def _rebuild_search(conn: pyodbc.Connection, active_slot: str | None, populate_timeout_hours: float) -> dict[str, int]:
+    target = "b" if active_slot == "a" else "a"
+    table = f"{LIVE}.{search_table(target)}"
+    titles, akas = (int(v or 0) for v in conn.execute(SEARCH_SOURCE_COUNTS).fetchone())
+    if titles >= AKA_SEQ_START or AKA_SEQ_START + akas > MAX_SEQ:
+        raise LoadError(f"search id ranges too small for {titles:,} titles / {akas:,} alternate titles "
+                        f"(see AKA_SEQ_START in schema.py)")
+    built_at = conn.execute("SELECT SYSDATETIME()").fetchone()[0]
+    _exec(conn, f"UPDATE {SEARCH_STATE_TABLE} SET building_slot = ?, building_started = ? WHERE id = 1",
+          target, built_at)
+    _exec(conn, f"DROP TABLE IF EXISTS {table}")
+    _exec(conn, create_search_table_sql(target))
+    _timed(conn, f"filled {table}", fill_search_table_sql(target))
+    _timed(conn, f"key index on {table}", search_key_index_sql(target))
+    _exec(conn, search_ft_index_sql(target))
+    rows = titles + akas
+    logger.info(f"full-text index created on {table} ({rows:,} titles); waiting for population")
+    _wait_for_population(conn, table, rows, populate_timeout_hours)
+
+    _exec(conn, f"UPDATE {SEARCH_STATE_TABLE} SET active_slot = ?, built_at = ?, "
+                f"building_slot = NULL, building_started = NULL WHERE id = 1", target, built_at)
+    logger.info(f"search now uses {table}")
+    if active_slot:
+        time.sleep(SLOT_SWITCH_GRACE_SEC)
+        _exec(conn, f"DROP TABLE IF EXISTS {LIVE}.{search_table(active_slot)}")
+        logger.info(f"dropped previous search table {search_table(active_slot)}")
+    return {"rebuilt": rows}
+
+
+def _wait_for_population(conn: pyodbc.Connection, table: str, rows: int, timeout_hours: float) -> None:
+    t0 = time.monotonic()
+    deadline = t0 + timeout_hours * 3600
+    started = False
+    last_log = t0
+    while True:
+        status, items, fails = conn.execute(
+            "SELECT CAST(OBJECTPROPERTYEX(OBJECT_ID(?), 'TableFulltextPopulateStatus') AS INT), "
+            "CAST(OBJECTPROPERTYEX(OBJECT_ID(?), 'TableFulltextItemCount') AS INT), "
+            "CAST(OBJECTPROPERTYEX(OBJECT_ID(?), 'TableFulltextFailCount') AS INT)",
+            table, table, table,
+        ).fetchone()
+        items = items or 0
+        if status in _POPULATING:
+            started = True
+        elif started or items >= rows:
+            break
+        now = time.monotonic()
+        if now - last_log >= POPULATE_LOG_EVERY_SEC:
+            rate = items / max(now - t0, 1)
+            eta = f", ~{(rows - items) / rate / 60:.0f} min left" if rate > 0 and items < rows else ""
+            logger.info(f"full-text population of {table}: {items:,}/{rows:,} ({rate:,.0f}/s{eta})")
+            last_log = now
+        if now > deadline:
+            raise LoadError(f"full-text population of {table} not finished after {timeout_hours}h "
+                            f"({items:,}/{rows:,}); the previous search table stays active")
+        time.sleep(POPULATE_POLL_SEC)
+    logger.info(f"full-text population of {table} finished in {(time.monotonic() - t0) / 60:.0f} min: "
+                f"{items:,} indexed, {fails or 0:,} failed")

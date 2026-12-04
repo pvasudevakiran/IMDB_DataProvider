@@ -166,7 +166,7 @@ def run_ingest_core(settings, force: bool = False) -> tuple[str, dict, int] | No
         if not force and sqlload.live_data_present(conn) and sqlload.last_successful_source(conn) == source_meta:
             logger.info("IMDb files unchanged since last successful load; skipping (use --force to reload)")
             if not sqlload.search_table_ready(conn):
-                _sync_search(conn, run_id=None)
+                _sync_search(settings, conn, run_id=None)
             return None
 
         run_id = sqlload.start_run(conn, build_id, source_meta)
@@ -189,14 +189,14 @@ def run_ingest_core(settings, force: bool = False) -> tuple[str, dict, int] | No
         conn.close()
 
 
-def _sync_search(conn=None, run_id: int | None = None) -> None:
+def _sync_search(settings, conn=None, run_id: int | None = None) -> None:
     """Update the full-text search table. A failure here leaves the new data live (search is
     just a day behind) and is retried by the next ingest, so it is logged, not raised."""
     own = conn is None
     try:
         if own:
             conn = db.connect(autocommit=True, query_timeout=0)
-        sqlload.sync_search(conn)
+        sqlload.sync_search(conn, settings.SEARCH_REBUILD_DAYS, settings.SEARCH_POPULATE_TIMEOUT_HOURS)
     except Exception as e:
         logger.exception(f"search table sync failed (data is live; search may be stale until next ingest): {e}")
         if run_id is not None:
@@ -209,19 +209,20 @@ def _sync_search(conn=None, run_id: int | None = None) -> None:
             conn.close()
 
 
-def run_search_sync(settings) -> None:
-    """Only (re)build / MERGE the full-text search table from the live tables."""
+def run_search_sync(settings, force_rebuild: bool = False) -> None:
+    """Only sync (or rebuild, when due or forced) the full-text search table from the live tables."""
     conn = db.connect(autocommit=True, query_timeout=0)
     try:
         sqlload.prepare_database(conn)
         if not sqlload.live_data_present(conn):
             raise RuntimeError("no live data loaded yet; run a full ingest first")
-        sqlload.sync_search(conn)
+        sqlload.sync_search(conn, settings.SEARCH_REBUILD_DAYS, settings.SEARCH_POPULATE_TIMEOUT_HOURS,
+                            force_rebuild=force_rebuild)
     finally:
         conn.close()
 
 
-def run_ingest_with_lock(force: bool = False, search_only: bool = False) -> bool:
+def run_ingest_with_lock(force: bool = False, search_only: bool = False, rebuild_search: bool = False) -> bool:
     """
     Run ingest guarded by cross-process file lock (META_DIR/ingest.lock).
     Non-blocking: if lock held, log and skip. Stale lock (older than
@@ -268,8 +269,8 @@ def run_ingest_with_lock(force: bool = False, search_only: bool = False) -> bool
     try:
         logger.info(f"ingest lock acquired by PID={pid}")
         t0 = time.perf_counter()
-        if search_only:
-            run_search_sync(settings)
+        if search_only or rebuild_search:
+            run_search_sync(settings, force_rebuild=rebuild_search)
             logger.info(f"Search sync completed in {(time.perf_counter() - t0) / 60:.1f} min")
             return True
         result = run_ingest_core(settings, force=force)
@@ -279,7 +280,7 @@ def run_ingest_with_lock(force: bool = False, search_only: bool = False) -> bool
         # Version file first: API workers clear their caches as soon as the new data is live
         write_version_file(build_id, source_meta)
         logger.info(f"Data live after {(time.perf_counter() - t0) / 60:.1f} min. Live build -> {build_id}")
-        _sync_search(run_id=run_id)
+        _sync_search(settings, run_id=run_id)
         logger.info(f"Ingest completed in {(time.perf_counter() - t0) / 60:.1f} min")
         return True
     except Exception as e:
@@ -298,12 +299,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true",
                         help="reload even if the IMDb files are unchanged, and skip the row-count sanity check")
     parser.add_argument("--search-only", action="store_true",
-                        help="only build/update the full-text search table from the data already loaded")
+                        help="only sync the full-text search table with the data already loaded "
+                             "(rebuilds it when missing or older than SEARCH_REBUILD_DAYS)")
+    parser.add_argument("--rebuild-search", action="store_true",
+                        help="rebuild the full-text search table now (implies --search-only; takes hours)")
     args = parser.parse_args(argv)
     settings = get_settings()
     setup_logging(settings.LOG_DIR, console=True)
     try:
-        return 0 if run_ingest_with_lock(force=args.force, search_only=args.search_only) else 1
+        return 0 if run_ingest_with_lock(force=args.force, search_only=args.search_only,
+                                         rebuild_search=args.rebuild_search) else 1
     except Exception as e:
         logger.exception(f"Ingest failed: {e}")
         return 1

@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     # API
     MAX_SEARCH_LIMIT: int = Field(default=100, ge=1, le=500, description="Max results per search")
 
+    # Full-text search table (see schema.py): rebuilt into the spare slot this often so the
+    # ranking order follows current votes; the rebuild waits for full-text population (hours).
+    SEARCH_REBUILD_DAYS: int = Field(default=7, ge=0, description="Days between search table rebuilds (0 = only when missing)")
+    SEARCH_POPULATE_TIMEOUT_HOURS: float = Field(default=10, gt=0, description="Give up waiting for full-text population after this")
+
     # Cache - in-process (cachetools)
     CACHE_TITLE_TTL: int = Field(default=6 * 3600, description="Title cache TTL seconds (6h)")
     CACHE_TITLE_MAX: int = Field(default=50_000, description="Max title cache entries")
@@ -60,8 +65,8 @@ class Settings(BaseSettings):
 
     # Ingest lock (multi-worker safety)
     INGEST_LOCK_STALE_SECONDS: int = Field(
-        default=6 * 3600,
-        description="Lock file older than this may be taken over (stale safeguard)",
+        default=12 * 3600,
+        description="Lock file older than this may be taken over (stale safeguard; a search rebuild holds it for hours)",
     )
     VERSION_POLL_INTERVAL: int = Field(
         default=15,

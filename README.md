@@ -65,7 +65,8 @@ Download datasets and load SQL Server (idempotent; only downloads changed files)
 ```bash
 python -m imdb_service.ingest          # skips the load if nothing changed since the last successful one
 python -m imdb_service.ingest --force  # reload anyway, and skip the row-count sanity check
-python -m imdb_service.ingest --search-only  # only build/update the full-text search table
+python -m imdb_service.ingest --search-only     # only sync the full-text search table with the loaded data
+python -m imdb_service.ingest --rebuild-search  # rebuild the search table now (takes ~3 hours)
 ```
 
 This will:
@@ -76,15 +77,16 @@ This will:
 - Refuse to continue if any table shrank by more than 10% against the live one (protects against a truncated download)
 - Swap `stage.*` → `dbo.*` in a single transaction, then write `dataset_version.json` so API workers clear their caches
 - Record the run in `dbo.ingest_runs`
-- `MERGE` the full-text search table (`dbo.title_search`) with the new titles; full-text change tracking re-indexes only the changed rows in the background
+- Sync the full-text search table with the new titles (deletes and inserts only what changed; full-text change tracking re-indexes those rows in the background). Every `SEARCH_REBUILD_DAYS` (default 7) the search table is instead **rebuilt** into the spare slot so its ranking order follows current votes; see [Search](#search)
 
-On the homelab (SQL Server 2025 Express, HDD) a full load of ~230M rows takes about 50 minutes, plus about 15 minutes for the search `MERGE`.
+On the homelab (SQL Server 2025 Express, HDD) a full load of ~230M rows takes about 50 minutes, plus about 15 minutes for the search sync.
 
-**First run only:** the search table is created and its full-text index is populated from scratch: ~49M titles at ~6k/s, so **about 2–3 hours**, in the background. Until that finishes, `/search` falls back to a substring scan, which is correct but slow (seconds to tens of seconds on a cold cache). Check progress with:
+**Search rebuilds (first run, then weekly):** the new search table is filled in ~20 minutes, then its full-text index is populated: ~49M titles at ~5k/s, so **about 3 hours**. Ingest waits for that (holding the ingest lock) and then switches the API over; until then the previous search table keeps serving. On the very first run there is no previous table, so `/search` falls back to a substring scan, which is correct but slow. Check progress in the ingest log or with:
 
 ```sql
-SELECT OBJECTPROPERTYEX(OBJECT_ID('IMDB.dbo.title_search'), 'TableFulltextPopulateStatus') AS status,  -- 1 = populating, 0/9 = done
-       OBJECTPROPERTYEX(OBJECT_ID('IMDB.dbo.title_search'), 'TableFulltextItemCount') AS indexed;
+SELECT * FROM IMDB.dbo.search_state;  -- active_slot, built_at, building_slot
+SELECT OBJECTPROPERTYEX(OBJECT_ID('IMDB.dbo.title_search_a'), 'TableFulltextPopulateStatus') AS status,  -- 1 = populating
+       OBJECTPROPERTYEX(OBJECT_ID('IMDB.dbo.title_search_a'), 'TableFulltextItemCount') AS indexed;
 ```
 
 ### 6. Run the API
@@ -148,7 +150,8 @@ docker compose logs -f imdb-api
 | `dbo.title_episode` | `title.episode` | PK `tconst`; `IX_title_episode_parent (parentTconst, seasonNumber, episodeNumber)` |
 | `dbo.name_basics` | `name.basics` | PK `nconst` |
 | `dbo.title_akas` | `title.akas` (+ `title_lc`) | PK `(titleId, ordering)` |
-| `dbo.title_search` | distinct lower-cased titles per `tconst` from the above (`is_aka` flag) | PK `id` (full-text key); `UX_title_search_key (tconst, title_hash)`; **full-text index** on `title` (catalog `imdb_ft`, neutral language, no stoplist, accent-insensitive, change tracking AUTO). Persistent: merged after each load instead of swapped |
+| `dbo.title_search_a`, `dbo.title_search_b` | distinct normalized titles per `tconst` (primary, original, alternate) | PK `id` = full-text key encoding rank, type and aka flag; `UX_title_search_<slot> (tconst, doc_hash)`; **full-text index** on `doc` (catalog `imdb_ft`, neutral language, no stoplist, accent-insensitive, change tracking AUTO). Two slots: one active, the other used for rebuilds. Not swapped through `stage` |
+| `dbo.search_state` | which search slot is active, when it was built, rebuild in progress | single row |
 | `dbo.title_basics`, `dbo.title_ratings` | views over `title_details` | raw IMDb shapes |
 | `dbo.ingest_runs` | ingest log | status, row counts, source ETags per run |
 
@@ -345,10 +348,14 @@ Dockerfile         # python:3.12-slim-bookworm + msodbcsql18 + mssql-tools18
 
 ### Search
 
-- `/search` uses the **full-text index** on `dbo.title_search`: every word of the query (one-letter words are skipped when longer ones exist) must start a word of the title (`dark kni` finds *The Dark Knight*; `amelie` finds *Amélie*). Results are ranked exact title > title starts with the query > title contains the query > other matches, then by votes, rating and year. Alternate titles only count with `include_akas=true`, and a match only through an alternate title ranks last, as before.
-- **Why full-text instead of `LIKE '%term%'`**: Express caps the buffer pool at ~1.4 GB for the whole instance. A substring scan of 13M titles (or 60M alternate titles) mostly reads from disk and took 5–27s cold in testing; full-text lookups touch only the matching rows.
-- Fallback: while the full-text index is in its first population, or for a query with no letters or digits, search uses the substring scan on lower-cased **binary-collation** columns (`*_lc`, `IX_title_details_search`).
-- Very common single words (`the`, `love`) match hundreds of thousands of titles and are slower; results are cached for 30 minutes.
+- `/search` matches **words**, ignoring case, accents and punctuation: every query word must start a word of the title (`dark kni` finds *The Dark Knight*, `amelie` finds *Amélie*, `schindlers list` finds *Schindler's List*). Results are ranked: exact title > title starts with the query > title contains the query as a phrase > title contains all the words; then by votes, rating and year. Alternate titles only count with `include_akas=true`, and an alternate-title match ranks below a primary-title match of the same kind.
+- **How it stays fast on an HDD**: Express caps the buffer pool at ~1.4 GB for the whole instance, so anything that reads one row per match is slow when a common word matches tens of thousands of titles (a `LIKE '%term%'` scan took 5–27 s cold; a full-text query that then looked up each match took ~30 s). Instead, everything needed to rank and filter a match lives in the full-text index:
+  - the full-text key (`id`) is assigned in popularity order (votes, rating, year), with alternate titles after all primary/original titles, and its low 4 bits hold the title type. Taking the first N matches by key gives the most popular ones, and `type=` is `[KEY] % 16 = code`, without reading any rows;
+  - the indexed text marks where a title starts and ends and carries the year: *The Dark Knight* (2008) is indexed as `xqbthe the dark knight xqeknight xqy2008`, so "exact title" and "starts with" are phrase queries and `year=` is one more word.
+
+  The API then reads only those ~30 candidate rows and sorts them exactly by today's votes. Cold queries take tens of milliseconds for the full-text part plus a few disk reads.
+- The ranking order is fixed when the table is built, so it is rebuilt weekly into the second slot (`SEARCH_REBUILD_DAYS`); titles added in between get keys after the existing ones of their range.
+- Fallback: until a search table exists, or for a query with no letters or digits, search uses a substring scan on lower-cased **binary-collation** columns (`*_lc`, `IX_title_details_search`).
 - ID parameters are cast to `VARCHAR` in every query, so lookups by `tconst`/`nconst` are index seeks (pyodbc sends strings as `NVARCHAR`, which would otherwise force a scan).
 
 ### SQL Server Express

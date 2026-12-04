@@ -11,11 +11,12 @@ Live tables: title_details (title.basics + title.ratings), title_principals, tit
 title_episode, name_basics, title_akas; plus views dbo.title_basics / dbo.title_ratings
 and the dbo.ingest_runs log.
 
-Search: dbo.title_search holds every distinct lower-cased title per tconst (primary, original
-and alternate titles) under a full-text index. Unlike the tables above it is persistent: a
-full-text index cannot move between schemas, and fully repopulating ~50M rows takes hours.
-Ingest MERGEs it with the freshly loaded data after each swap; full-text change tracking
-(AUTO) then re-indexes just the changed rows in the background.
+Search: dbo.title_search_a / _b hold every distinct normalized title per tconst (primary,
+original and alternate titles) under a full-text index whose key encodes the ranking order;
+dbo.search_state names the active one. Unlike the tables above they are not swapped through
+stage: a full-text index cannot move between schemas and populating ~50M rows takes hours.
+Ingest syncs the active slot incrementally after each load and rebuilds into the other slot
+every SEARCH_REBUILD_DAYS (see the full-text section below).
 """
 
 from dataclasses import dataclass, field
@@ -241,81 +242,197 @@ def primary_key_sql(t: LiveTable, schema: str = STAGE) -> str:
             f"PRIMARY KEY CLUSTERED ({cols}) {PAGE}")
 
 
+
+
 # --- Full-text title search ----------------------------------------------------------
+#
+# One row per distinct (tconst, normalized title): primary, original and alternate titles.
+# The full-text index answers which rows match; everything needed to rank and filter the
+# matches is packed into the row's full-text key, so a search reads only the full-text index
+# plus the handful of rows it returns (no per-match lookups, which on an HDD with Express's
+# small buffer pool cost seconds per thousand matches):
+#
+#   id = seq * TYPE_SLOTS + type_code
+#   seq: primary/original titles 1.. in popularity order (numVotes, averageRating, startYear
+#        desc), alternate titles from AKA_SEQ_START.. in the same order. Ordering matches by
+#        id = alternate titles last, most popular first.
+#   type_code: TITLE_TYPE_CODES[titleType] ("[KEY] % 16 = code" filters by type).
+#
+# Indexed text (column doc) for "The Dark Knight" (2008):  xqbthe the dark knight xqeknight xqy2008
+#   xqb<first word> / xqe<last word> mark where the title starts and ends (exact and
+#   starts-with matches become phrase queries); xqy<year> filters by year.
+#   Fused onto real words so each marker is as selective as the word itself.
+#
+# Ranking order drifts as votes change, so the table is rebuilt every SEARCH_REBUILD_DAYS
+# into the other of two slots (title_search_a / _b) while the current one keeps serving; the
+# API reads the active slot from dbo.search_state. In between, ingest syncs the active slot
+# incrementally (new titles get ids after the current maximum of their range).
 
 FT_CATALOG = "imdb_ft"
-SEARCH_TABLE = f"{LIVE}.title_search"
+SEARCH_SLOTS = ("a", "b")
+SEARCH_STATE_TABLE = f"{LIVE}.search_state"
+
+TYPE_SLOTS = 16
+TITLE_TYPE_CODES: dict[str, int] = {
+    "movie": 1, "tvseries": 2, "tvepisode": 3, "short": 4, "video": 5, "tvmovie": 6,
+    "tvminiseries": 7, "tvspecial": 8, "videogame": 9, "tvshort": 10, "tvpilot": 11,
+}  # anything else: 0
+AKA_SEQ_START = 60_000_000                 # ~13M primary/original titles today
+MAX_SEQ = INT_MAX // TYPE_SLOTS            # 134,217,727 (~36M alternate titles today)
+AKA_KEY_START = AKA_SEQ_START * TYPE_SLOTS
+
+DOC_BEGIN = "xqb"
+DOC_END = "xqe"
+DOC_YEAR = "xqy"
+
+# Apostrophes are dropped (schindler's -> schindlers), any other run of characters that are
+# not letters, marks or digits becomes one space. db.search_tokens() does the same to queries.
+APOSTROPHES = "'’ʼ`´"
+_APOSTROPHE_RE = "[''\\x{2019}\\x{02BC}`\\x{00B4}]"
+_NON_WORD_RE = "[^\\p{L}\\p{M}\\p{N}]+"
+
+
+def search_table(slot: str) -> str:
+    if slot not in SEARCH_SLOTS:
+        raise ValueError(f"unknown search slot {slot!r}")
+    return f"title_search_{slot}"
+
+
+def _normalize_title_sql(expr: str) -> str:
+    return (f"CAST(LTRIM(RTRIM(REGEXP_REPLACE(REGEXP_REPLACE({expr}, N'{_APOSTROPHE_RE}', N''), "
+            f"N'{_NON_WORD_RE}', N' '))) AS NVARCHAR(2000)) COLLATE {SEARCH_COLLATION}")
+
+
+_TYPE_CODE_SQL = ("CASE LOWER(d.titleType) "
+                  + " ".join(f"WHEN '{k}' THEN {v}" for k, v in TITLE_TYPE_CODES.items())
+                  + " ELSE 0 END")
+
+SEARCH_STATE_DDL = f"""
+IF OBJECT_ID(N'{SEARCH_STATE_TABLE}', N'U') IS NULL
+CREATE TABLE {SEARCH_STATE_TABLE} (
+    id               TINYINT      NOT NULL CONSTRAINT PK_search_state PRIMARY KEY CONSTRAINT CK_search_state_one CHECK (id = 1),
+    active_slot      CHAR(1)      NULL,     -- slot the API searches
+    built_at         DATETIME2(0) NULL,     -- when the active slot was fully rebuilt (ranking order)
+    building_slot    CHAR(1)      NULL,     -- slot being rebuilt, if any
+    building_started DATETIME2(0) NULL
+);
+IF NOT EXISTS (SELECT 1 FROM {SEARCH_STATE_TABLE}) INSERT INTO {SEARCH_STATE_TABLE} (id) VALUES (1);
+"""
 
 CREATE_FT_CATALOG = f"""
 IF NOT EXISTS (SELECT 1 FROM sys.fulltext_catalogs WHERE name = N'{FT_CATALOG}')
     CREATE FULLTEXT CATALOG [{FT_CATALOG}] WITH ACCENT_SENSITIVITY = OFF
 """
 
-CREATE_SEARCH_TABLE = f"""
-CREATE TABLE {SEARCH_TABLE} (
-    id         INT IDENTITY(1,1) NOT NULL,
-    tconst     VARCHAR(16)    NOT NULL,
-    title      NVARCHAR(2000) COLLATE {SEARCH_COLLATION} NOT NULL,  -- lower-cased
-    title_hash BINARY(16)     NOT NULL,                             -- MD5(title): sync key
-    is_aka     BIT            NOT NULL,                             -- 0 = primary/original title
-    CONSTRAINT PK_title_search PRIMARY KEY CLUSTERED (id) {PAGE}
-)
-"""
+SEARCH_SOURCE = f"{STAGE}.title_search_src"
 
-CREATE_SEARCH_KEY_INDEX = (
-    f"CREATE UNIQUE INDEX UX_title_search_key ON {SEARCH_TABLE} (tconst, title_hash) INCLUDE (is_aka) {PAGE}"
-)
-
-# Neutral word breaker (titles are in every language), no stoplist so "the"/"a" are searchable.
-CREATE_SEARCH_FT_INDEX = f"""
-CREATE FULLTEXT INDEX ON {SEARCH_TABLE} (title LANGUAGE 0)
-    KEY INDEX PK_title_search ON [{FT_CATALOG}]
-    WITH (CHANGE_TRACKING = AUTO, STOPLIST = OFF)
-"""
-
-# Every distinct (tconst, lower-cased title) from the live tables. A title that is the
-# primary or original title is not an aka, even if it also appears in title.akas.
+# Every distinct (tconst, normalized title) of a title in title_details, with its document,
+# ranking inputs and type. A title that is the primary or original title is not an aka,
+# even if it also appears in title.akas.
 BUILD_SEARCH_SOURCE = f"""
-SELECT tconst, title, CAST(HASHBYTES('MD5', title) AS BINARY(16)) AS title_hash,
-       CAST(MIN(is_aka) AS BIT) AS is_aka
-INTO {STAGE}.title_search_src
-FROM (
-    SELECT tconst, primaryTitle_lc AS title, 0 AS is_aka
+WITH raw AS (
+    SELECT tconst, {_normalize_title_sql('primaryTitle_lc')} AS norm, 0 AS is_aka
     FROM {LIVE}.title_details WHERE primaryTitle_lc IS NOT NULL
     UNION ALL
-    SELECT tconst, originalTitle_lc, 0
+    SELECT tconst, {_normalize_title_sql('originalTitle_lc')}, 0
     FROM {LIVE}.title_details
     WHERE originalTitle_lc IS NOT NULL AND (primaryTitle_lc IS NULL OR originalTitle_lc <> primaryTitle_lc)
     UNION ALL
-    SELECT titleId, title_lc, 1
+    SELECT titleId, {_normalize_title_sql('title_lc')}, 1
     FROM {LIVE}.title_akas WHERE title_lc IS NOT NULL
-) t
-GROUP BY tconst, title
-"""
-
-INDEX_SEARCH_SOURCE = (
-    f"CREATE UNIQUE CLUSTERED INDEX CX_title_search_src ON {STAGE}.title_search_src (tconst, title_hash)"
+), titles AS (
+    SELECT tconst, norm, CAST(MIN(is_aka) AS BIT) AS is_aka
+    FROM raw WHERE norm <> N''
+    GROUP BY tconst, norm
 )
-
-FILL_SEARCH_TABLE = f"""
-INSERT INTO {SEARCH_TABLE} WITH (TABLOCK) (tconst, title, title_hash, is_aka)
-SELECT tconst, title, title_hash, is_aka FROM {STAGE}.title_search_src
+SELECT t.tconst, t.is_aka, {_TYPE_CODE_SQL} AS type_code,
+       d.numVotes, d.averageRating, d.startYear,
+       x.doc, CAST(HASHBYTES('MD5', x.doc) AS BINARY(16)) AS doc_hash
+INTO {SEARCH_SOURCE}
+FROM titles t
+JOIN {LIVE}.title_details d ON d.tconst = t.tconst
+CROSS APPLY (SELECT CAST(CONCAT(
+        N'{DOC_BEGIN}', LEFT(t.norm, CHARINDEX(N' ', t.norm + N' ') - 1), N' ',
+        t.norm,
+        N' {DOC_END}', RIGHT(t.norm, CHARINDEX(N' ', REVERSE(t.norm) + N' ') - 1),
+        CASE WHEN d.startYear IS NOT NULL THEN CONCAT(N' {DOC_YEAR}', d.startYear) END
+    ) AS NVARCHAR(4000)) AS doc) x
 """
 
-# One merge-join pass over both (tconst, title_hash)-ordered sides; returns change counts.
-# No TABLOCK: the API keeps searching while this runs (it reads title_search WITH (NOLOCK)).
-MERGE_SEARCH_TABLE = f"""
+INDEX_SEARCH_SOURCE = f"CREATE UNIQUE CLUSTERED INDEX CX_title_search_src ON {SEARCH_SOURCE} (tconst, doc_hash)"
+
+SEARCH_SOURCE_COUNTS = f"SELECT SUM(CASE WHEN is_aka = 0 THEN 1 ELSE 0 END), SUM(CASE WHEN is_aka = 1 THEN 1 ELSE 0 END) FROM {SEARCH_SOURCE}"
+
+_RANK_ORDER = "numVotes DESC, averageRating DESC, startYear DESC, tconst, doc_hash"
+
+
+def create_search_table_sql(slot: str) -> str:
+    t = search_table(slot)
+    return f"""
+CREATE TABLE {LIVE}.{t} (
+    id       INT            NOT NULL,   -- full-text key: seq * {TYPE_SLOTS} + type_code (see schema.py)
+    tconst   VARCHAR(16)    NOT NULL,
+    doc_hash BINARY(16)     NOT NULL,   -- MD5(doc): sync key
+    is_aka   BIT            NOT NULL,   -- 0 = primary/original title
+    doc      NVARCHAR(4000) NOT NULL,   -- indexed text (normalized title + markers)
+    CONSTRAINT PK_{t} PRIMARY KEY CLUSTERED (id) {PAGE}
+)"""
+
+
+def fill_search_table_sql(slot: str) -> str:
+    return f"""
+INSERT INTO {LIVE}.{search_table(slot)} WITH (TABLOCK) (id, tconst, doc_hash, is_aka, doc)
+SELECT (CASE WHEN is_aka = 1 THEN {AKA_SEQ_START} ELSE 1 END
+        + ROW_NUMBER() OVER (PARTITION BY is_aka ORDER BY {_RANK_ORDER}) - 1) * {TYPE_SLOTS} + type_code,
+       tconst, doc_hash, is_aka, doc
+FROM {SEARCH_SOURCE}"""
+
+
+def search_key_index_sql(slot: str) -> str:
+    t = search_table(slot)
+    return f"CREATE UNIQUE INDEX UX_{t} ON {LIVE}.{t} (tconst, doc_hash) INCLUDE (is_aka) {PAGE}"
+
+
+def search_ft_index_sql(slot: str) -> str:
+    # Neutral word breaker (titles are in every language), no stoplist so "the"/"a" are searchable.
+    t = search_table(slot)
+    return f"""
+CREATE FULLTEXT INDEX ON {LIVE}.{t} (doc LANGUAGE 0)
+    KEY INDEX PK_{t} ON [{FT_CATALOG}]
+    WITH (CHANGE_TRACKING = AUTO, STOPLIST = OFF)"""
+
+
+SEARCH_KEYS_EXHAUSTED = 50_101
+
+
+def sync_search_table_sql(slot: str) -> str:
+    """
+    Incremental sync of a slot with stage.title_search_src: delete rows whose title, year, type
+    or aka flag changed or that are gone, insert new ones with ids after the current maximum of
+    their range (ranked among themselves). Returns one row: deleted, inserted.
+    """
+    t = f"{LIVE}.{search_table(slot)}"
+    return f"""
 SET NOCOUNT ON;
-DECLARE @changes TABLE (action NVARCHAR(10) NOT NULL);
-MERGE {SEARCH_TABLE} AS s
-USING {STAGE}.title_search_src AS n
-   ON s.tconst = n.tconst AND s.title_hash = n.title_hash
-WHEN MATCHED AND s.is_aka <> n.is_aka THEN
-    UPDATE SET is_aka = n.is_aka
-WHEN NOT MATCHED BY TARGET THEN
-    INSERT (tconst, title, title_hash, is_aka) VALUES (n.tconst, n.title, n.title_hash, n.is_aka)
-WHEN NOT MATCHED BY SOURCE THEN
-    DELETE
-OUTPUT $action INTO @changes;
-SELECT action, COUNT(*) FROM @changes GROUP BY action;
+SET XACT_ABORT ON;
+DECLARE @deleted INT, @inserted INT, @next_title INT, @next_aka INT, @new_titles INT, @new_akas INT;
+DELETE t FROM {t} t
+WHERE NOT EXISTS (SELECT 1 FROM {SEARCH_SOURCE} s
+                  WHERE s.tconst = t.tconst AND s.doc_hash = t.doc_hash
+                    AND s.is_aka = t.is_aka AND s.type_code = t.id % {TYPE_SLOTS});
+SET @deleted = @@ROWCOUNT;
+SELECT @next_title = ISNULL(MAX(id) / {TYPE_SLOTS}, 0) + 1 FROM {t} WHERE id < {AKA_KEY_START};
+SELECT @next_aka = ISNULL(MAX(id) / {TYPE_SLOTS}, {AKA_SEQ_START - 1}) + 1 FROM {t} WHERE id >= {AKA_KEY_START};
+SELECT @new_titles = SUM(CASE WHEN s.is_aka = 0 THEN 1 ELSE 0 END), @new_akas = SUM(CASE WHEN s.is_aka = 1 THEN 1 ELSE 0 END)
+FROM {SEARCH_SOURCE} s WHERE NOT EXISTS (SELECT 1 FROM {t} x WHERE x.tconst = s.tconst AND x.doc_hash = s.doc_hash);
+IF @next_title + ISNULL(@new_titles, 0) >= {AKA_SEQ_START} OR @next_aka + ISNULL(@new_akas, 0) > {MAX_SEQ}
+    THROW {SEARCH_KEYS_EXHAUSTED}, 'search table id range exhausted; full rebuild needed', 1;
+INSERT INTO {t} (id, tconst, doc_hash, is_aka, doc)
+SELECT (CASE WHEN s.is_aka = 1 THEN @next_aka ELSE @next_title END
+        + ROW_NUMBER() OVER (PARTITION BY s.is_aka ORDER BY {_RANK_ORDER.replace('tconst', 's.tconst').replace('doc_hash', 's.doc_hash')}) - 1) * {TYPE_SLOTS} + s.type_code,
+       s.tconst, s.doc_hash, s.is_aka, s.doc
+FROM {SEARCH_SOURCE} s
+WHERE NOT EXISTS (SELECT 1 FROM {t} x WHERE x.tconst = s.tconst AND x.doc_hash = s.doc_hash);
+SET @inserted = @@ROWCOUNT;
+SELECT @deleted AS deleted, @inserted AS inserted;
 """

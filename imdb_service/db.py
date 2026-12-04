@@ -8,9 +8,9 @@ the column row by row.
 """
 
 import queue
-import re
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -18,6 +18,19 @@ import pyodbc
 from loguru import logger
 
 from imdb_service.config import get_settings
+from imdb_service.schema import (
+    AKA_KEY_START,
+    APOSTROPHES,
+    DOC_BEGIN,
+    DOC_END,
+    DOC_YEAR,
+    LIVE,
+    SEARCH_SLOTS,
+    SEARCH_STATE_TABLE,
+    TITLE_TYPE_CODES,
+    TYPE_SLOTS,
+    search_table,
+)
 
 ID = "CAST(? AS VARCHAR(16))"
 CODE = "CAST(? AS VARCHAR(64))"
@@ -166,22 +179,14 @@ def data_status() -> dict[str, Any]:
                     SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM dbo.title_details) THEN 1 ELSE 0 END AS BIT) AS loaded
                 """
             ).fetchone()
-            fts = conn.execute(
-                """
-                SELECT OBJECTPROPERTY(OBJECT_ID(N'dbo.title_search', N'U'), 'TableHasActiveFulltextIndex'),
-                       CAST(OBJECTPROPERTYEX(OBJECT_ID(N'dbo.title_search', N'U'), 'TableFulltextPopulateStatus') AS INT)  -- sql_variant: pyodbc can't read it
-                """
-            ).fetchone()
-            if not fts or fts[0] != 1:
-                search_index = "missing"
-            elif fts[1] == 1:
-                search_index = "populating"
-            else:
-                search_index = "ready"
-            return {"database": "ok", "data_loaded": bool(row[0]), "search_index": search_index}
+            active, ready, building = conn.execute(_SEARCH_STATE_SQL).fetchone()
+            search_index = "ready" if active and ready else ("building" if building else "missing")
+            return {"database": "ok", "data_loaded": bool(row[0]), "search_index": search_index,
+                    "search_rebuilding": bool(active and ready and building)}
     except (DatabaseUnavailable, pyodbc.Error) as e:
         logger.warning(f"health: database check failed: {e}")
-        return {"database": "unavailable", "data_loaded": False, "search_index": "unknown"}
+        return {"database": "unavailable", "data_loaded": False, "search_index": "unknown",
+                "search_rebuilding": False}
 
 
 def get_dataset_version() -> str | None:
@@ -193,38 +198,79 @@ def get_dataset_version() -> str | None:
 
 # --- Parameterized query helpers ---
 
-_FTS_CHECK_INTERVAL_SEC = 60.0
-_fts_state: tuple[bool, float] = (False, -_FTS_CHECK_INTERVAL_SEC)
-_WORD = re.compile(r"\w+")
+# Active full-text slot (schema.py: dbo.title_search_a / _b); re-read at most once a minute.
+_SEARCH_STATE_SQL = f"""
+SET NOCOUNT ON;
+DECLARE @active CHAR(1), @building CHAR(1);
+IF OBJECT_ID(N'{SEARCH_STATE_TABLE}', N'U') IS NOT NULL
+    SELECT @active = active_slot, @building = building_slot FROM {SEARCH_STATE_TABLE} WHERE id = 1;
+SELECT @active,
+       CASE WHEN OBJECTPROPERTY(OBJECT_ID(N'{LIVE}.title_search_' + @active, N'U'), 'TableHasActiveFulltextIndex') = 1
+            THEN 1 ELSE 0 END,
+       @building;
+"""
+_SLOT_CHECK_INTERVAL_SEC = 60.0
+_slot_state: tuple[str | None, float] = (None, -_SLOT_CHECK_INTERVAL_SEC)
+
+MAX_QUERY_TOKENS = 16
+_MAX_CANDIDATES = 2000
+_DROP_APOSTROPHES = {ord(c): None for c in APOSTROPHES}
 
 
-def _fulltext_ready(conn: pyodbc.Connection) -> bool:
-    """dbo.title_search has an active full-text index that is not in its initial full population."""
-    global _fts_state
-    ready, checked = _fts_state
-    if time.monotonic() - checked < _FTS_CHECK_INTERVAL_SEC:
-        return ready
-    row = conn.execute(
-        """
-        SELECT OBJECTPROPERTY(OBJECT_ID(N'dbo.title_search', N'U'), 'TableHasActiveFulltextIndex'),
-               CAST(OBJECTPROPERTYEX(OBJECT_ID(N'dbo.title_search', N'U'), 'TableFulltextPopulateStatus') AS INT)  -- sql_variant: pyodbc can't read it
-        """
-    ).fetchone()
-    # PopulateStatus 1 = full population in progress (index incomplete)
-    ready = bool(row and row[0] == 1 and row[1] != 1)
-    _fts_state = (ready, time.monotonic())
-    return ready
+def _active_search_slot(conn: pyodbc.Connection, refresh: bool = False) -> str | None:
+    global _slot_state
+    slot, checked = _slot_state
+    if not refresh and time.monotonic() - checked < _SLOT_CHECK_INTERVAL_SEC:
+        return slot
+    active, ready, _ = conn.execute(_SEARCH_STATE_SQL).fetchone()
+    slot = active if active in SEARCH_SLOTS and ready == 1 else None
+    _slot_state = (slot, time.monotonic())
+    return slot
 
 
-def _fulltext_query(words: list[str]) -> str:
+def search_tokens(text: str) -> list[str]:
     """
-    Every word as a prefix term, all required: 'dark knight' -> '"dark*" AND "knight*"'.
-    One-letter words ('s' in "schindler's list", 'x' in "x-men") expand to a huge share of the
-    index as prefixes, so they are left out when longer words exist; ranking still compares
-    the whole query against each candidate title.
+    Lower-cased words of text, split exactly as schema.py normalizes the indexed titles:
+    apostrophes dropped ("schindler's" -> "schindlers"), anything that is not a letter,
+    combining mark or digit separates words.
     """
-    longer = [w for w in words if len(w) > 1]
-    return " AND ".join(f'"{w[:64]}*"' for w in (longer or words)[:16])
+    tokens: list[str] = []
+    word: list[str] = []
+    for ch in text.lower().translate(_DROP_APOSTROPHES):
+        if unicodedata.category(ch)[0] in "LMN":
+            word.append(ch)
+        elif word:
+            tokens.append("".join(word))
+            word = []
+    if word:
+        tokens.append("".join(word))
+    return tokens
+
+
+def _tier_queries(tokens: list[str], year: int | None) -> list[tuple[int, str]]:
+    """
+    Full-text conditions per match tier (see schema.py for the indexed text):
+      3 exact title         "xqbdark dark knight xqeknight"
+      2 title starts with   NEAR(("xqbdark", "dark", "kni*"), 0, TRUE)   (one word: "xqbdar*")
+      1 phrase anywhere     NEAR(("dark", "kni*"), 0, TRUE)               (two or more words)
+      0 all words           "dark*" AND "kni*"
+    Only the last word is a prefix in tiers 1-2. In tier 0 every word is, except one-letter
+    words when longer ones exist (as prefixes they expand to a large share of the index).
+    """
+    ws = tokens[:MAX_QUERY_TOKENS]
+    first, last = ws[0], ws[-1]
+    tiers = [(3, '"' + " ".join([DOC_BEGIN + first, *ws, DOC_END + last]) + '"')]
+    if len(ws) == 1:
+        tiers.append((2, f'"{DOC_BEGIN}{first}*"'))
+    else:
+        phrase = ", ".join([*(f'"{w}"' for w in ws[:-1]), f'"{last}*"'])
+        tiers.append((2, f'NEAR(("{DOC_BEGIN}{first}", {phrase}), 0, TRUE)'))
+        tiers.append((1, f"NEAR(({phrase}), 0, TRUE)"))
+    longer = [w for w in ws if len(w) > 1] or ws
+    tiers.append((0, " AND ".join(f'"{w}*"' for w in longer)))
+    if year is not None:
+        tiers = [(t, f'({cond}) AND "{DOC_YEAR}{year}"') for t, cond in tiers]
+    return tiers
 
 
 def search(
@@ -237,20 +283,31 @@ def search(
 ) -> list[dict[str, Any]]:
     """
     Search titles; optional year/type filter; optional akas.
-    Rank: exact title (3) > title prefix (2) > title contains query (1) > other match (0),
-    then numVotes, averageRating, startYear (desc). Matches only via an alternate title
-    (include_akas) rank 0.
+    Rank: exact title (3) > title starts with the query (2) > title contains the query as a
+    phrase (1) > title contains all query words (0); a match only through an alternate title
+    (include_akas) ranks below a primary/original-title match of the same tier. Then numVotes,
+    averageRating, startYear (desc).
 
-    Candidates come from the full-text index on dbo.title_search: every query word must start
-    a word of the title ("dark kni" matches "The Dark Knight"; accents are ignored). Until that
-    index is built, or for queries without word characters, falls back to a substring scan.
+    Uses the full-text index (words, accent- and punctuation-insensitive: "dark kni" finds
+    "The Dark Knight", "amelie" finds "Amélie"). Until a search table is built, or for a query
+    with no letters or digits, falls back to a substring scan.
     """
     q_clean = q.strip().lower() if q else ""
     if not q_clean:
         return []
-    words = _WORD.findall(q_clean)
-    if words and _fulltext_ready(conn):
-        return _search_fulltext(conn, q_clean, words, year, title_type, limit, include_akas)
+    tokens = search_tokens(q_clean)
+    if tokens:
+        slot = _active_search_slot(conn)
+        if slot:
+            try:
+                return _search_fulltext(conn, slot, tokens, year, title_type, limit, include_akas)
+            except pyodbc.Error as e:
+                if not _is_missing_object(e):
+                    raise
+                # The active slot was just switched and the old table dropped: re-read it.
+                slot = _active_search_slot(conn, refresh=True)
+                if slot:
+                    return _search_fulltext(conn, slot, tokens, year, title_type, limit, include_akas)
     return _search_like(conn, q_clean, year, title_type, limit, include_akas)
 
 
@@ -267,38 +324,81 @@ def _type_year_filters(title_type: str | None, year: int | None) -> tuple[str, l
 
 
 def _search_fulltext(
-    conn: pyodbc.Connection, q_clean: str, words: list[str], year: int | None,
+    conn: pyodbc.Connection, slot: str, tokens: list[str], year: int | None,
     title_type: str | None, limit: int, include_akas: bool,
 ) -> list[dict[str, Any]]:
-    like_contains = f"%{_like_escape(q_clean)}%"
-    like_prefix = f"{_like_escape(q_clean)}%"
-    filters, filter_params = _type_year_filters(title_type, year)
-    aka_filter = "" if include_akas else " AND s.is_aka = 0"
-    sql = f"""
-        WITH m AS (
-            SELECT s.tconst,
-                   MAX(CASE
-                         WHEN s.is_aka = 1 THEN 0
-                         WHEN s.title = ? THEN 3
-                         WHEN s.title LIKE ? THEN 2
-                         WHEN s.title LIKE ? THEN 1
-                         ELSE 0
-                       END) AS match_score
-            -- NOLOCK: the nightly MERGE must not block searches; a dirty read here only means
-            -- a just-added/removed title shows up a few minutes early or late.
-            FROM dbo.title_search s WITH (NOLOCK)
-            WHERE CONTAINS(s.title, ?){aka_filter}
-            GROUP BY s.tconst
-        )
-        SELECT TOP (?) d.tconst, d.titleType, d.primaryTitle, d.startYear, d.genres, d.averageRating, d.numVotes,
-               m.match_score
-        FROM m
-        JOIN dbo.title_details d ON d.tconst = m.tconst
-        WHERE 1 = 1 {filters}
-        ORDER BY m.match_score DESC, d.numVotes DESC, d.averageRating DESC, d.startYear DESC, d.tconst
     """
-    params: list[Any] = [q_clean, like_prefix, like_contains, _fulltext_query(words), limit, *filter_params]
-    return _rows(conn.execute(sql, params))
+    1. Candidates from the full-text index alone: the full-text key orders matches by
+       popularity and encodes type and aka-ness, so tier, type filter and order need no row
+       lookups (schema.py). The year filter is an indexed word.
+    2. Look up only those candidates and rank them exactly with today's votes.
+    If de-duplicating titles leaves fewer than limit, fetch more candidates.
+    """
+    table = f"{LIVE}.{search_table(slot)}"
+    tiers = _tier_queries(tokens, year)
+    branches = " UNION ALL ".join(
+        f"SELECT [KEY] AS k, {tier} AS tier FROM CONTAINSTABLE({table}, doc, ?)" for tier, _ in tiers)
+    where: list[str] = []
+    where_params: list[Any] = []
+    if title_type:
+        code = TITLE_TYPE_CODES.get(title_type.lower())
+        if code is None:
+            return []
+        where.append(f"k % {TYPE_SLOTS} = ?")
+        where_params.append(code)
+    if not include_akas:
+        where.append(f"k < {AKA_KEY_START}")
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    candidates_sql = (f"SELECT TOP (?) k, MAX(tier) AS tier FROM ({branches}) c {where_sql} "
+                      f"GROUP BY k ORDER BY MAX(tier) DESC, k")
+    details_sql = f"""
+        SELECT s.id, s.tconst, s.is_aka, d.titleType, d.primaryTitle, d.startYear, d.genres,
+               d.averageRating, d.numVotes
+        FROM STRING_SPLIT(?, ',') j
+        JOIN {table} s WITH (NOLOCK) ON s.id = CAST(j.value AS INT)
+        JOIN {LIVE}.title_details d ON d.tconst = s.tconst
+    """
+    n = limit + 10 if not include_akas else 3 * limit + 10
+    while True:
+        candidates = conn.execute(candidates_sql, [n, *(c for _, c in tiers), *where_params]).fetchall()
+        if not candidates:
+            return []
+        tier_by_key = {int(k): int(t) for k, t in candidates}
+        rows = conn.execute(details_sql, ",".join(map(str, tier_by_key))).fetchall()
+        results = _rank_candidates(rows, tier_by_key, title_type, year)
+        if len(results) >= limit or len(candidates) < n or n >= _MAX_CANDIDATES:
+            return results[:limit]
+        n = min(n * 4, _MAX_CANDIDATES)
+
+
+def _rank_candidates(rows: list, tier_by_key: dict[int, int], title_type: str | None,
+                     year: int | None) -> list[dict[str, Any]]:
+    best: dict[str, tuple[int, int, Any]] = {}
+    for r in rows:
+        # Re-check filters against today's title_details (the index may be a day behind)
+        if title_type and (r.titleType or "").lower() != title_type.lower():
+            continue
+        if year is not None and r.startYear != year:
+            continue
+        tier = tier_by_key[r.id]
+        score = tier * 2 + (0 if r.is_aka else 1)
+        if r.tconst not in best or score > best[r.tconst][0]:
+            best[r.tconst] = (score, tier, r)
+
+    def order(item: tuple[int, int, Any]):
+        score, _, r = item
+        return (-score,
+                -(r.numVotes if r.numVotes is not None else -1),
+                -(r.averageRating if r.averageRating is not None else -1),
+                -(r.startYear if r.startYear is not None else -1),
+                r.tconst)
+
+    return [
+        {"tconst": r.tconst, "titleType": r.titleType, "primaryTitle": r.primaryTitle,
+         "startYear": r.startYear, "genres": r.genres, "averageRating": r.averageRating,
+         "numVotes": r.numVotes, "match_score": 0 if score % 2 == 0 else tier}
+        for score, tier, r in sorted(best.values(), key=order)
+    ]
 
 
 def _search_like(
