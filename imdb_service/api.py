@@ -1,12 +1,14 @@
 """
-FastAPI service for low-latency querying over IMDb Parquet data.
+FastAPI service for low-latency querying over the IMDb data in SQL Server (IMDB database).
 Scheduler and version watcher run in lifespan (single container, multi-worker safe).
 """
 
-from contextlib import asynccontextmanager
-from typing import Any, Literal
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, Iterator, Literal
 
+import pyodbc
 from fastapi import FastAPI, HTTPException, Query
+from loguru import logger
 
 from imdb_service.cache import (
     invalidate_caches,
@@ -16,7 +18,11 @@ from imdb_service.cache import (
 )
 from imdb_service.config import get_settings
 from imdb_service.db import (
-    get_connection,
+    DatabaseUnavailable,
+    DataNotLoaded,
+    close_pool,
+    connection,
+    data_status,
     get_credits,
     get_dataset_version,
     get_episodes_for_series,
@@ -53,16 +59,26 @@ async def lifespan(app: FastAPI):
     yield
     await stop_version_watcher()
     stop_scheduler()
+    close_pool()
 
 
 app = FastAPI(title="IMDb Data API", version="1.0.0", lifespan=lifespan)
 
 
-def _ensure_conn():
-    conn = get_connection()
-    if conn is None:
+@contextmanager
+def _db() -> Iterator[pyodbc.Connection]:
+    """Pooled SQL Server connection; unavailable database or unloaded data -> 503."""
+    try:
+        with connection() as conn:
+            yield conn
+    except DataNotLoaded:
         raise HTTPException(status_code=503, detail="No data loaded. Run ingest first.")
-    return conn
+    except DatabaseUnavailable as e:
+        logger.error(f"database unavailable: {e}")
+        raise HTTPException(status_code=503, detail="Database unavailable.")
+    except pyodbc.OperationalError as e:
+        logger.error(f"database error: {e}")
+        raise HTTPException(status_code=503, detail="Database unavailable.")
 
 
 def _list_from_row(val: Any) -> list[str]:
@@ -75,13 +91,11 @@ def _list_from_row(val: Any) -> list[str]:
 
 @app.get("/health")
 def health():
-    """Health check; reports data availability."""
-    conn = get_connection()
-    version = get_dataset_version()
+    """Health check; reports database reachability and data availability."""
     return {
         "status": "ok",
-        "data_loaded": conn is not None,
-        "dataset_version": version,
+        **data_status(),
+        "dataset_version": get_dataset_version(),
     }
 
 
@@ -96,13 +110,13 @@ def search(
     """Search titles by name; optional year/type filter. Sorted by match score, votes, rating."""
     settings = get_settings()
     limit = min(limit, settings.MAX_SEARCH_LIMIT)
-    conn = _ensure_conn()
     q_norm = q.strip()
     if not q_norm:
         return SearchResponse(results=[], total=0)
 
     def loader():
-        return db_search(conn, q_norm, year, type if type != "any" else None, limit, include_akas)
+        with _db() as conn:
+            return db_search(conn, q_norm, year, type if type != "any" else None, limit, include_akas)
 
     rows = cache_search(q_norm, year, type if type != "any" else None, limit, include_akas, loader)
     results = []
@@ -129,8 +143,8 @@ def get_title_by_id(
 ):
     """Title details: basics, ratings, crew. For tvseries, optional seasons + episodes."""
     def loader():
-        conn = _ensure_conn()
-        return get_title(conn, tconst)
+        with _db() as conn:
+            return get_title(conn, tconst)
 
     row = cache_title_lookup(tconst, loader)
     if not row:
@@ -157,11 +171,11 @@ def get_title_by_id(
     )
 
     if include_episodes and str(row.get("titleType", "")).lower() == "tvseries":
-        conn = _ensure_conn()
-        seasons = get_season_summary(conn, tconst)
+        with _db() as conn:
+            seasons = get_season_summary(conn, tconst)
+            # First 50 episodes
+            eps, _ = get_episodes_for_series(conn, tconst, None, 50, 0)
         out.seasons_count = len(seasons)
-        # First N episodes (e.g. first 20)
-        eps, _ = get_episodes_for_series(conn, tconst, None, 50, 0)
         out.episodes = [
             {
                 "tconst": e["tconst"],
@@ -182,8 +196,8 @@ def get_title_credits(
     limit: int = Query(50, ge=1, le=500),
 ):
     """Cast and crew for a title from title.principals + name.basics."""
-    conn = _ensure_conn()
-    rows = get_credits(conn, tconst, category, limit)
+    with _db() as conn:
+        rows = get_credits(conn, tconst, category, limit)
     cast_crew = []
     for r in rows:
         chars = r.get("characters")
@@ -210,8 +224,8 @@ def get_title_credits(
 def get_person_by_id(nconst: str):
     """Person details with knownForTitles expanded (basics + ratings)."""
     def loader():
-        conn = _ensure_conn()
-        return get_person(conn, nconst)
+        with _db() as conn:
+            return get_person(conn, nconst)
 
     row = cache_person_lookup(nconst, loader)
     if not row:
@@ -248,11 +262,11 @@ def get_series_episodes(
     offset: int = Query(0, ge=0),
 ):
     """Episodes for a TV series; optional season filter."""
-    conn = _ensure_conn()
-    # Resolve series title
-    title_row = get_title(conn, tconst)
-    series_title = title_row.get("primaryTitle") if title_row else None
-    episodes, total = get_episodes_for_series(conn, tconst, season, limit, offset)
+    with _db() as conn:
+        # Resolve series title
+        title_row = get_title(conn, tconst)
+        series_title = title_row.get("primaryTitle") if title_row else None
+        episodes, total = get_episodes_for_series(conn, tconst, season, limit, offset)
     return EpisodesResponse(
         tconst=tconst,
         series_title=series_title,

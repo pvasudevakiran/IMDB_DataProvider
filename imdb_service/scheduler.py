@@ -5,20 +5,26 @@ Schedules nightly ingest at 22:00 Asia/Kolkata. Only one worker runs ingest (fil
 
 import asyncio
 import os
+import subprocess
+import sys
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
-
-from imdb_service.ingest import run_ingest_with_lock
 
 
 _scheduler: AsyncIOScheduler | None = None
 
 
 def _run_ingest_in_executor() -> None:
-    """Sync ingest (with lock); must not block event loop, so run in executor."""
-    run_ingest_with_lock()
+    """
+    Run ingest as a child process (python -m imdb_service.ingest) and wait for it.
+    The TSV transform is CPU-bound Python; in-process it would hold this API worker's
+    GIL for minutes. The child takes the same file lock, so only one ingest runs.
+    """
+    rc = subprocess.run([sys.executable, "-m", "imdb_service.ingest"], check=False).returncode
+    if rc != 0:
+        logger.error(f"scheduled ingest exited with code {rc}")
 
 
 async def _scheduled_ingest_job() -> None:

@@ -1,13 +1,12 @@
 # IMDb Data Provider
 
-Production-ready Python project providing a **high-performance local API** over IMDb non-commercial datasets. Data is ingested from [IMDb datasets](https://datasets.imdbws.com/), converted to Parquet, and queried via DuckDB with a FastAPI layer and optional caching.
+Production-ready Python project providing a **high-performance local API** over IMDb non-commercial datasets. Data is ingested nightly from [IMDb datasets](https://datasets.imdbws.com/) into a **SQL Server** database named **`IMDB`**, and served by a FastAPI layer with caching.
 
 ## Features
 
-- **Single-container design**: One Docker image runs the FastAPI API and the nightly ingest scheduler; no host cron, systemd, or separate ingest container. The API starts immediately and keeps serving while ingestion runs in the background.
-- **Nightly ingestion**: Download only changed TSV.gz files (ETag/Last-Modified), stream to Parquet with DuckDB. Scheduled in-app at 22:00 Asia/Kolkata via APScheduler (FastAPI lifespan).
-- **Columnar storage**: Parquet for fast reads; serving tables (e.g. `title_details`) for common queries
-- **DuckDB**: SQL views over Parquet, parameterized queries
+- **Single-container design**: One Docker image runs the FastAPI API and the nightly ingest scheduler; no host cron, systemd, or separate ingest container. The API keeps serving while ingestion runs.
+- **Nightly ingestion**: Download only changed TSV.gz files (ETag/Last-Modified), stream-transform them and bulk-load with `bcp` into SQL Server staging tables, index, then **atomically swap** them live. Scheduled in-app at 22:00 Asia/Kolkata via APScheduler (FastAPI lifespan). Skipped automatically when no file changed since the last successful load.
+- **SQL Server storage**: Database `IMDB`, page-compressed tables, **full-text title search** (primary, original and alternate titles; accent-insensitive), and an `ingest_runs` log table.
 - **FastAPI**: Health, search, title details, credits, person, series episodes
 - **Caching**: In-process TTL + LRU (cachetools); optional Redis; version-based invalidation after ingest; multi-worker safe (version watcher clears caches when dataset changes).
 - **Movies & TV**: Supports `movie`, `tvseries`, `tvepisode`, and other title types
@@ -15,8 +14,9 @@ Production-ready Python project providing a **high-performance local API** over 
 ## System requirements
 
 - Python 3.10+
-- ~10GB+ disk for TSV + Parquet (IMDb datasets are large)
-- SSD/NVMe recommended for low-latency queries
+- **SQL Server 2019+** (tested on SQL Server 2025 Express). The loaded data is ~10 GB page-compressed and a reload needs roughly twice that while old and new tables coexist, so Express editions before 2025 (10 GB cap) are too small; 2025 Express (50 GB cap) is fine.
+- **Microsoft ODBC Driver 18** and **mssql-tools18** (`bcp`) on the machine running the app (both are installed in the Docker image)
+- ~5 GB disk for the downloaded TSV.gz files, plus ~10 GB scratch space during ingest (`TMP_DIR`)
 
 ---
 
@@ -41,31 +41,53 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-### 3. Configuration
+### 3. Create the database (once)
+
+As `sa` (or another sysadmin), create the `IMDB` database and the `imdb_app` login the app uses:
+
+```bash
+sqlcmd -S <host>,1433 -U sa -C -i sql/00_create_database.sql -v IMDB_APP_PASSWORD="<strong password>"
+```
+
+The script is idempotent (re-running it resets the `imdb_app` password). It sets SIMPLE recovery, because the data can always be reloaded from IMDb. You don't create any tables: ingest creates and loads them.
+
+### 4. Configuration
 
 ```bash
 cp .env.example .env
-# Edit .env if needed (DATA_DIR, LOG_DIR, cache sizes, etc.)
+# Set SQL_SERVER_HOST / SQL_SERVER_PASSWORD (and DATA_DIR, LOG_DIR, cache sizes, etc. if needed)
 ```
 
-### 4. Run ingest (first time)
+### 5. Run ingest (first time)
 
-Download datasets and build Parquet (idempotent; only downloads changed files):
+Download datasets and load SQL Server (idempotent; only downloads changed files):
 
 ```bash
-python -m imdb_service.ingest
+python -m imdb_service.ingest          # skips the load if nothing changed since the last successful one
+python -m imdb_service.ingest --force  # reload anyway, and skip the row-count sanity check
+python -m imdb_service.ingest --search-only  # only build/update the full-text search table
 ```
 
 This will:
 
-- Create `data/tsv/` and download `.tsv.gz` files from IMDb
-- Create `data/parquet_builds/YYYYMMDD_HHMMSS/` with Parquet files
-- Set `data/current` (symlink or `current_build.txt` on Windows) to the new build
-- Write `data/dataset_version.txt` for cache invalidation
+- Download `.tsv.gz` files from IMDb into `DOWNLOAD_DIR` (`manifest.json` keeps their ETag/Last-Modified)
+- For each file: convert IMDb's `\N` nulls, validate numbers and add lower-cased search columns, write a load file to `TMP_DIR`, and `bcp` it into a `stage.*` table
+- Build `stage.title_details` (basics + ratings), then add page-compressed primary keys and indexes
+- Refuse to continue if any table shrank by more than 10% against the live one (protects against a truncated download)
+- Swap `stage.*` → `dbo.*` in a single transaction, then write `dataset_version.json` so API workers clear their caches
+- Record the run in `dbo.ingest_runs`
+- `MERGE` the full-text search table (`dbo.title_search`) with the new titles; full-text change tracking re-indexes only the changed rows in the background
 
-Allow 15–45+ minutes depending on network and disk. Subsequent runs only re-download changed files and rebuild Parquet.
+On the homelab (SQL Server 2025 Express, HDD) a full load of ~230M rows takes about 50 minutes, plus about 15 minutes for the search `MERGE`.
 
-### 5. Run the API
+**First run only:** the search table is created and its full-text index is populated from scratch: ~49M titles at ~6k/s, so **about 2–3 hours**, in the background. Until that finishes, `/search` falls back to a substring scan, which is correct but slow (seconds to tens of seconds on a cold cache). Check progress with:
+
+```sql
+SELECT OBJECTPROPERTYEX(OBJECT_ID('IMDB.dbo.title_search'), 'TableFulltextPopulateStatus') AS status,  -- 1 = populating, 0/9 = done
+       OBJECTPROPERTYEX(OBJECT_ID('IMDB.dbo.title_search'), 'TableFulltextItemCount') AS indexed;
+```
+
+### 6. Run the API
 
 **Recommended (multi-worker, in-app scheduler):**
 
@@ -88,16 +110,16 @@ uvicorn imdb_service.api:app --host 0.0.0.0 --port 8000
 
 ## Docker Compose deployment (recommended)
 
-One service (`imdb-api`) runs the FastAPI API and the APScheduler-based nightly ingest. The layout uses **separate bind mounts** for performance and safety.
+One service (`imdb-api`) runs the FastAPI API and the APScheduler-based nightly ingest. Data lives in SQL Server. On the homelab that is the `sql_server-kiran` container, which uses `network_mode: host` on port 1433, so Compose maps `host.docker.internal` to the host gateway.
 
 ### Exact Compose commands
 
 ```bash
-# Create volume directories (so they exist and can be chown'd)
-mkdir -p volumes/downloads volumes/tmp volumes/parquet_builds volumes/meta volumes/logs
+# Once: create the IMDB database + imdb_app login (see "Create the database" above), then
+echo "SQL_SERVER_PASSWORD=<imdb_app password>" >> .env && chmod 600 .env
 
-# Optional: run as non-root (container user is 1000:1000 by default)
-chown -R 1000:1000 volumes
+# Create volume directories (container user is 1000:1000 by default)
+sh docker/create-volume-dirs.sh && chown -R 1000:1000 /mnt/disk7/docker/imdb-data-import
 
 # Build and start
 docker compose up -d --build
@@ -106,60 +128,79 @@ docker compose up -d --build
 docker compose logs -f imdb-api
 ```
 
-### Where data is stored on the host
+### Where data is stored
 
-All persistent data lives under **`./volumes/`**:
-
-| Host path | Container path | Purpose |
+| Location | Container path | Purpose |
 |-----------|----------------|---------|
-| `./volumes/downloads` | `/app/data/downloads` | Downloaded `*.tsv.gz` files and `manifest.json` (etag/last-modified) |
-| `./volumes/tmp` | `/app/data/tmp` | Staging: intermediate build; atomic promote to parquet_builds |
-| `./volumes/parquet_builds` | `/app/data/parquet_builds` | Versioned Parquet builds (`YYYYMMDD_HHMMSS/`) |
-| `./volumes/meta` | `/app/data` | Current pointer (`current_build.txt`), `dataset_version.json`, `ingest.lock` (survives restarts) |
-| `./volumes/logs` | `/app/logs` | Daily API and ingest logs |
-| `./volumes/duckdb` (optional) | `/app/data/duckdb` | Optional persistent DuckDB files; uncomment in `docker-compose.yml` if used |
+| SQL Server database `IMDB` | — | All IMDb tables (`dbo.*`), staging tables during ingest (`stage.*`), `dbo.ingest_runs` |
+| `/mnt/disk7/docker/imdb-data-import/downloads` | `/app/data/downloads` | Downloaded `*.tsv.gz` files and `manifest.json` (etag/last-modified) |
+| `/mnt/disk7/docker/imdb-data-import/tmp` | `/app/data/tmp` | Scratch: transformed load files for `bcp`, each deleted once its table is loaded |
+| `/mnt/disk7/docker/imdb-data-import/meta` | `/app/data` | `dataset_version.json`, `ingest.lock` (survive restarts) |
+| `/mnt/disk7/docker/imdb-data-import/logs` | `/app/logs` | Daily ingest logs |
 
-### Why downloads / tmp / parquet are separate
+### Tables in `IMDB`
 
-- **Downloads**: Durability and reuse—downloaded `.tsv.gz` and manifest are kept so incremental ingest only fetches changed files. Isolating them avoids accidental deletion and allows a different mount/disk for large downloads.
-- **Tmp (staging)**: Ingest builds Parquet into `tmp` first, then **atomically** moves the completed build to `parquet_builds`. If the process crashes mid-build, only `tmp` is affected; `parquet_builds` and the current pointer never point at half-written data.
-- **Parquet builds**: Final output only. The API and `current` pointer reference builds here; separating from tmp and downloads avoids corruption and keeps I/O patterns clear (read-heavy parquet vs write-heavy ingest).
+| Table / view | Source | Key / indexes |
+|--------------|--------|---------------|
+| `dbo.title_details` | `title.basics` + `title.ratings` (+ `primaryTitle_lc`, `originalTitle_lc`) | PK `tconst`; `IX_title_details_search (titleType, startYear) INCLUDE (lower-cased titles, numVotes)` |
+| `dbo.title_principals` | `title.principals` | PK `(tconst, ordering)` |
+| `dbo.title_crew` | `title.crew` | PK `tconst` |
+| `dbo.title_episode` | `title.episode` | PK `tconst`; `IX_title_episode_parent (parentTconst, seasonNumber, episodeNumber)` |
+| `dbo.name_basics` | `name.basics` | PK `nconst` |
+| `dbo.title_akas` | `title.akas` (+ `title_lc`) | PK `(titleId, ordering)` |
+| `dbo.title_search` | distinct lower-cased titles per `tconst` from the above (`is_aka` flag) | PK `id` (full-text key); `UX_title_search_key (tconst, title_hash)`; **full-text index** on `title` (catalog `imdb_ft`, neutral language, no stoplist, accent-insensitive, change tracking AUTO). Persistent: merged after each load instead of swapped |
+| `dbo.title_basics`, `dbo.title_ratings` | views over `title_details` | raw IMDb shapes |
+| `dbo.ingest_runs` | ingest log | status, row counts, source ETags per run |
+
+List columns (`genres`, `directors`, `writers`, `primaryProfession`, `knownForTitles`) are stored as IMDb's comma-separated strings; the API returns them as JSON arrays.
+
+### Why the ingest is staged and swapped
+
+- **Downloads** are kept so incremental ingest only fetches changed files.
+- **Staging**: every table is loaded into the `stage` schema and fully indexed before anything live changes. The swap is a single transaction of `ALTER SCHEMA ... TRANSFER` statements, a metadata-only operation that completes in under a second. If ingest fails at any step before that, `dbo` is untouched and the API keeps serving the previous data.
+- **Space**: during a reload the old and new tables coexist, so the database needs about twice the size of the loaded data. The data file keeps that free space for the next night, so don't shrink it.
 
 ### Environment variables (Compose)
 
 Compose passes (and you can override in `.env` or override file):
 
+- `SQL_SERVER_HOST` (default `host.docker.internal`), `SQL_SERVER_PORT` (`1433`), `SQL_SERVER_DATABASE` (`IMDB`), `SQL_SERVER_USER` (`imdb_app`), **`SQL_SERVER_PASSWORD` (required, from `.env`)**
 - `DATA_DIR=/app/data`
 - `DOWNLOAD_DIR=/app/data/downloads`
 - `TMP_DIR=/app/data/tmp`
-- `PARQUET_DIR=/app/data/parquet_builds`
-- `META_DIR=/app/data` (current pointer, version file, lock)
+- `META_DIR=/app/data` (version file, lock)
 - `LOG_DIR=/app/logs`
 - `UPDATE_TIME=22:00`
 - `TZ=Asia/Kolkata`
 - `ENABLE_AKAS=true` (or `false`)
-- **Uvicorn workers**: Default is 4 (set in Dockerfile CMD). To change, override `command` in Compose, e.g. `command: ["uvicorn", "imdb_service.api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]`.
+- **Uvicorn workers**: Default is 4 (set in Dockerfile CMD). To change, override `command` in Compose, e.g. `command: ["uvicorn", "imdb_service.api:app", "--host", "0.0.0.0", "--port", "11100", "--workers", "2"]`.
+
+Optional app settings: `SQL_POOL_SIZE` (idle connections kept per worker, default 8), `SQL_QUERY_TIMEOUT` (seconds, default 30), `SQL_SERVER_TRUST_CERT` (default `true`, for SQL Server's self-signed certificate), `BCP_BATCH_SIZE`.
 
 ### Permissions and ownership
 
-- The image runs as user **1000:1000** (non-root). Ensure host directories under `./volumes/` are writable by that user:
-  - `chown -R 1000:1000 ./volumes`
+- The image runs as user **1000:1000** (non-root). Ensure the host volume directories are writable by that user:
+  - `chown -R 1000:1000 /mnt/disk7/docker/imdb-data-import`
 - Or set `PUID` and `PGID` in `.env` and use `user: "${PUID}:${PGID}"` in Compose so the container user matches your host user.
 
 ### Healthcheck and port
 
-- The service exposes port **8000** (override with `PORT` in `.env`, e.g. `PORT=9000`).
-- Compose configures a **healthcheck** against `GET /health` (interval 30s, 3 retries). Use `docker compose ps` to see health status.
+- The service exposes port **11100** (override the host port with `PORT` in `.env`).
+- Compose configures a **healthcheck** against `GET /health` (interval 30s, 3 retries). Use `docker compose ps` to see health status. `/health` reports `database: ok|unavailable` and `data_loaded`.
 
 ### First run and manual ingest
 
-The first time you start the stack, no Parquet data exists until the first ingest (scheduled at 22:00 Asia/Kolkata or run manually). To populate immediately:
+Until the first ingest completes, the tables don't exist, and data endpoints return 503 (`/health` shows `data_loaded: false`). To populate immediately instead of waiting for 22:00:
 
 ```bash
-docker compose run --rm imdb-api python -m imdb_service.ingest
+docker compose exec imdb-api python -m imdb_service.ingest
 ```
 
-Then (re)start the API: `docker compose up -d`.
+Load history:
+
+```sql
+SELECT TOP 10 id, build_id, started_at, finished_at, status, row_counts, error FROM IMDB.dbo.ingest_runs ORDER BY id DESC;
+```
 
 ### Optional: local dev override
 
@@ -175,7 +216,7 @@ Nightly ingest is **scheduled inside the application**, not via host cron or sys
 - **Timezone**: Asia/Kolkata.
 - **Schedule**: 22:00 (10:00 PM IST) daily via `CronTrigger`.
 - **Misfire**: `coalesce=True`, `max_instances=1`, `misfire_grace_time=3600` (1 hour).
-- The scheduled job runs the ingest logic in a **thread pool** (`run_in_executor`) so the event loop is never blocked for long.
+- The scheduled job starts `python -m imdb_service.ingest` as a **child process** (awaited from a thread pool via `run_in_executor`). The TSV transform is CPU-bound Python, so running it inside an API worker would stall that worker's requests.
 
 No separate cron or systemd timer is required when running the API (or the Docker container).
 
@@ -185,7 +226,7 @@ No separate cron or systemd timer is required when running the API (or the Docke
 
 When running with **multiple Uvicorn workers** (e.g. `--workers 4`), each worker process starts its own scheduler. To ensure only **one** worker runs ingest at a time:
 
-- **Lock file**: `{DATA_DIR}/ingest.lock` (e.g. `data/ingest.lock`).
+- **Lock file**: `{META_DIR}/ingest.lock` (e.g. `data/ingest.lock`).
 - **Mechanism**: `filelock` library (cross-process, works across Uvicorn workers in the same container).
 - **Acquisition**: **Non-blocking**. If the lock is held, the job logs *"ingest skipped due to lock (PID=…)"* and returns; it does not wait.
 - **Stale lock**: If the lock file is older than `INGEST_LOCK_STALE_SECONDS` (default 6 hours), the process may attempt a takeover (remove stale file and acquire). If the lock is still held or takeover fails, it skips with a clear log. This avoids silent deadlock if a previous worker crashed without releasing.
@@ -198,9 +239,9 @@ Only the worker that acquires the lock runs the full ingest; others skip. All wo
 
 With multiple workers, each process has its own **in-process caches**. When one worker completes ingest and updates the dataset, other workers must invalidate their caches and use the new data.
 
-- **Dataset version file**: After a successful ingest and **atomic** switch of `data/current`, the ingest worker writes `{DATA_DIR}/dataset_version.json` with:
+- **Dataset version file**: After a successful ingest and **atomic** swap of the SQL Server tables, the ingest process writes `{META_DIR}/dataset_version.json` with:
   - `version_id`: monotonically increasing integer
-  - `build_id`: parquet build folder name (e.g. `20260207_093159`)
+  - `build_id`: ingest run id (timestamp, e.g. `20261204_003709`; also in `dbo.ingest_runs`)
   - `timestamp`: ISO build time
   - `source`: etag/last-modified metadata for the downloaded files
 
@@ -208,10 +249,9 @@ With multiple workers, each process has its own **in-process caches**. When one 
   - Each worker runs a lightweight background task that **polls** `dataset_version.json` every `VERSION_POLL_INTERVAL` seconds (default 15).
   - When the file’s content/mtime indicates a **version change**, the worker:
     - Clears its local caches
-    - Reloads DuckDB view pointers (next request uses `get_connection()` which reads `data/current` from disk, so no persistent connection to “reload”; clearing caches is enough)
     - Logs: *"worker PID=… detected version change; caches cleared; views reloaded"*
 
-- **Order of operations**: Ingest builds Parquet into `data/parquet_builds/<build_id>/`, then **atomically** switches `data/current` (symlink or `current_build.txt`), then writes `dataset_version.json` **last**. So other workers only see the new version after the new data is ready.
+- **Order of operations**: Ingest loads and indexes `stage.*`, swaps it into `dbo` in one transaction, then writes `dataset_version.json` **last**. Queries see the new data as soon as the swap commits; the version file then clears stale cache entries.
 
 **Limitation**: Cache invalidation is driven by polling. After an ingest completes, other workers may continue serving from their cache for up to **VERSION_POLL_INTERVAL** seconds (e.g. 15s) until they detect the version change. This is acceptable for a home server.
 
@@ -225,7 +265,7 @@ You can still run ingest manually (e.g. to backfill before first schedule):
 python -m imdb_service.ingest
 ```
 
-This uses the same file lock: if another process (or the scheduler) holds the lock, the CLI run will skip. For **host-based scheduling** (without using the in-app scheduler), see `examples/cron/` and `examples/systemd/` for legacy cron and systemd timer examples.
+This uses the same file lock: if another process (or the scheduler) holds the lock, the CLI run will skip. The CLI exits non-zero if the ingest failed. For **host-based scheduling** (without using the in-app scheduler), see `examples/cron/` and `examples/systemd/` for legacy cron and systemd timer examples.
 
 ---
 
@@ -281,59 +321,58 @@ imdb_service/
   __main__.py      # run API: python -m imdb_service
   api.py           # FastAPI app + lifespan (scheduler, version watcher)
   cache.py         # Per-worker TTL+LRU cache; clear on version change
-  config.py        # pydantic-settings, .env; DOWNLOAD_DIR, TMP_DIR, PARQUET_DIR, META_DIR
-  db.py            # DuckDB views and parameterized queries
-  ingest.py        # Ingest: build in TMP_DIR, promote to PARQUET_DIR, file lock
+  config.py        # pydantic-settings, .env; SQL Server + DOWNLOAD_DIR, TMP_DIR, META_DIR
+  db.py            # pyodbc connection pool and parameterized T-SQL queries
+  schema.py        # Table specs: staging DDL, transform rules, keys and indexes
+  sqlload.py       # TSV transform -> bcp -> index -> atomic stage->dbo swap
+  ingest.py        # Downloads, file lock, ingest orchestration (CLI: --force)
   models.py        # Pydantic response schemas
   scheduler.py     # APScheduler (AsyncIOScheduler), 22:00 Asia/Kolkata
   versioning.py    # dataset_version.json read/write, version watcher
   utils.py         # Logging, null/list parsing
+sql/
+  00_create_database.sql  # One-time: IMDB database + imdb_app login (run as sa)
 docker/
   entrypoint.sh    # Creates dirs under mounted volumes; exec uvicorn
 docker-compose.yml
 docker-compose.override.yml   # Optional local dev
-Dockerfile
-volumes/           # Host bind mounts (create and chown 1000:1000)
-  downloads/       # *.tsv.gz + manifest.json
-  tmp/             # Staging; atomic promote to parquet_builds
-  parquet_builds/  # Versioned Parquet builds
-  meta/            # current_build.txt, dataset_version.json, ingest.lock (mounted as /app/data)
-  logs/            # Daily logs
-  duckdb/          # Optional
+Dockerfile         # python:3.12-slim-bookworm + msodbcsql18 + mssql-tools18
 ```
 
 ---
 
 ## Performance tips
 
-### Why Parquet + DuckDB?
+### Search
 
-- **Parquet** is columnar: only needed columns are read, which reduces I/O and speeds up filters and aggregations. IMDb TSV is row-oriented and large; converting once to Parquet makes repeated queries much faster.
-- **DuckDB** is an in-process analytical engine that can query Parquet directly with SQL, with predicate pushdown and efficient scans. No separate database server is required, which fits a home-server setup.
+- `/search` uses the **full-text index** on `dbo.title_search`: every word of the query (one-letter words are skipped when longer ones exist) must start a word of the title (`dark kni` finds *The Dark Knight*; `amelie` finds *Amélie*). Results are ranked exact title > title starts with the query > title contains the query > other matches, then by votes, rating and year. Alternate titles only count with `include_akas=true`, and a match only through an alternate title ranks last, as before.
+- **Why full-text instead of `LIKE '%term%'`**: Express caps the buffer pool at ~1.4 GB for the whole instance. A substring scan of 13M titles (or 60M alternate titles) mostly reads from disk and took 5–27s cold in testing; full-text lookups touch only the matching rows.
+- Fallback: while the full-text index is in its first population, or for a query with no letters or digits, search uses the substring scan on lower-cased **binary-collation** columns (`*_lc`, `IX_title_details_search`).
+- Very common single words (`the`, `love`) match hundreds of thousands of titles and are slower; results are cached for 30 minutes.
+- ID parameters are cast to `VARCHAR` in every query, so lookups by `tconst`/`nconst` are index seeks (pyodbc sends strings as `NVARCHAR`, which would otherwise force a scan).
 
-### SSD/NVMe recommendation
+### SQL Server Express
 
-Parquet and DuckDB benefit from low-latency storage. Putting `DATA_DIR` (and if possible `LOG_DIR`) on an SSD or NVMe drive reduces query latency and ingest time compared to spinning disks.
+Express caps the buffer pool at ~1.4 GB **per instance**, shared by every database on it, and the IMDB data is ~10 GB, so most lookups by id read a few pages from disk (tens of ms). A nightly reload pushes other databases' pages out of memory for a while; if the instance hosts latency-sensitive apps, keep the 22:00 schedule away from their busy hours.
 
 ### How caching works
 
 - **In-process (default)**: cachetools `TTLCache` is used for title lookups (by `tconst`), person lookups (by `nconst`), and search results. Each cache has a TTL (e.g. 6h for title/person, 30m for search) and a max size (e.g. 50k / 20k entries). LRU eviction applies when the cache is full.
-- **Invalidation**: The cache key includes the current **dataset version** (from `data/dataset_version.json`). When the version file changes (after a successful ingest), each worker’s **version watcher** clears that worker’s local caches so the next request uses the new data.
+- **Invalidation**: The cache key includes the current **dataset version** (from `dataset_version.json`). When the version file changes (after a successful ingest), each worker’s **version watcher** clears that worker’s local caches so the next request uses the new data.
 - **Optional Redis**: If `REDIS_URL` is set, the same keys (with prefix) and TTLs are used in Redis so that multiple API processes or machines can share the cache.
 
 ### Scaling concurrency (uvicorn workers) on a home server
 
-- **Recommended**: `uvicorn imdb_service.api:app --host 0.0.0.0 --port 8000 --workers 4`. Each worker runs the scheduler and the version watcher; only one worker acquires the ingest lock and runs the nightly job. All workers serve requests; when ingest completes, the version watcher in each worker clears caches within about `VERSION_POLL_INTERVAL` seconds.
-- **Single worker**: One process; scheduler and watcher still run. No lock contention.
-- **Multiple workers**: DuckDB is in-process per request (no long-lived connection); each worker has its own in-memory caches. Caches are cleared on version change via the version watcher.
+- **Recommended**: `uvicorn imdb_service.api:app --host 0.0.0.0 --port 11100 --workers 4`. Each worker runs the scheduler and the version watcher; only one ingest runs (file lock). All workers serve requests; when ingest completes, the version watcher in each worker clears caches within about `VERSION_POLL_INTERVAL` seconds.
+- Each worker keeps its own small pool of SQL Server connections (`SQL_POOL_SIZE`); connections idle for over 30s are checked with `SELECT 1` before reuse.
 
 ---
 
 ## Observability and safety
 
-- **Logging**: Loguru logs to console and to daily files under `LOG_DIR`. Look for: *"scheduler started in PID=…"*, *"ingest lock acquired by PID=…"*, *"ingest skipped due to lock (PID=…)"*, *"dataset version updated to …"*, *"worker PID=… detected version change; caches cleared; views reloaded"*.
-- **Read-consistency during ingest**: Ingest builds Parquet into a **new** versioned folder (`data/parquet_builds/<build_id>/`). Only after all files are written and validated does it **atomically** switch `data/current` (symlink or `current_build.txt`), then write `dataset_version.json`. If ingest fails at any step, the API continues serving the previous `data/current`; the new build is never pointed to until it is complete.
-- **API**: If no data is loaded (e.g. ingest never run), `/health` reports `data_loaded: false` and other endpoints return 503 until data is available.
+- **Logging**: Loguru logs to console (and, for ingest, to daily files under `LOG_DIR`). Look for: *"scheduler started in PID=…"*, *"ingest lock acquired by PID=…"*, *"bcp stage.… rows in …s"*, *"swapped stage -> dbo"*, *"dataset version updated to …"*, *"worker PID=… detected version change; caches cleared; views reloaded"*.
+- **Read-consistency during ingest**: New data is loaded and indexed in `stage.*`; `dbo.*` changes only in the final swap transaction. If ingest fails, the API keeps serving the previous data and the failure is recorded in `dbo.ingest_runs`.
+- **API**: If SQL Server is unreachable or no data is loaded, `/health` says so (`database`, `data_loaded`) and data endpoints return 503.
 
 ---
 

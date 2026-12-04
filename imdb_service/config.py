@@ -2,8 +2,6 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
-
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -18,10 +16,22 @@ class Settings(BaseSettings):
     # Paths (optional overrides for Docker volume layout; default derived from DATA_DIR)
     DATA_DIR: Path = Field(default=Path("./data"), description="Base data directory")
     LOG_DIR: Path = Field(default=Path("./logs"), description="Log directory")
-    DOWNLOAD_DIR: Path | None = Field(default=None, description="Downloads and manifest; default DATA_DIR/downloads")
-    TMP_DIR: Path | None = Field(default=None, description="Staging/temp for ingest; default DATA_DIR/tmp")
-    PARQUET_DIR: Path | None = Field(default=None, description="Versioned parquet builds; default DATA_DIR/parquet_builds")
-    META_DIR: Path | None = Field(default=None, description="Pointer, version, lock files; default DATA_DIR")
+    DOWNLOAD_DIR: Path | None = Field(default=None, description="Downloads and manifest; default DATA_DIR/tsv")
+    TMP_DIR: Path | None = Field(default=None, description="Scratch space for bcp load files; default DATA_DIR/tmp")
+    META_DIR: Path | None = Field(default=None, description="Version and lock files; default DATA_DIR")
+
+    # SQL Server (database holds all IMDb tables; see sql/00_create_database.sql)
+    SQL_SERVER_HOST: str = Field(default="localhost", description="SQL Server host")
+    SQL_SERVER_PORT: int = Field(default=1433, description="SQL Server TCP port")
+    SQL_SERVER_DATABASE: str = Field(default="IMDB", description="Database name")
+    SQL_SERVER_USER: str = Field(default="imdb_app", description="SQL login")
+    SQL_SERVER_PASSWORD: str = Field(default="", description="SQL login password")
+    SQL_SERVER_DRIVER: str = Field(default="ODBC Driver 18 for SQL Server", description="ODBC driver name")
+    SQL_SERVER_TRUST_CERT: bool = Field(default=True, description="Trust the server's (self-signed) TLS certificate")
+    SQL_POOL_SIZE: int = Field(default=8, ge=1, description="Max idle pooled connections per worker")
+    SQL_QUERY_TIMEOUT: int = Field(default=30, ge=0, description="API query timeout seconds (0 = none)")
+    BCP_PATH: str = Field(default="/opt/mssql-tools18/bin/bcp", description="Path to the bcp bulk-copy utility")
+    BCP_BATCH_SIZE: int = Field(default=100_000, ge=1000, description="Rows per bcp batch")
 
     # IMDb dataset
     IMDB_BASE_URL: str = Field(
@@ -63,36 +73,29 @@ class Settings(BaseSettings):
     REDIS_KEY_PREFIX: str = Field(default="imdb:", description="Redis key prefix")
 
     def _meta(self) -> Path:
-        """Directory for manifest, version, lock, current pointer."""
+        """Directory for version and lock files."""
         return self.META_DIR if self.META_DIR is not None else self.DATA_DIR
 
-    def get_parquet_dir(self) -> Path:
-        """Resolved parquet builds directory."""
-        return self.PARQUET_DIR if self.PARQUET_DIR is not None else self.DATA_DIR / "parquet_builds"
-
-    def get_current_link(self) -> Path:
-        """Path to current symlink (points to active parquet build)."""
-        return self._meta() / "current"
+    def odbc_connection_string(self) -> str:
+        """ODBC connection string for pyodbc."""
+        def esc(v: str) -> str:
+            # ODBC: wrap in braces, double any closing brace
+            return "{" + v.replace("}", "}}") + "}"
+        parts = [
+            f"DRIVER={esc(self.SQL_SERVER_DRIVER)}",
+            f"SERVER=tcp:{self.SQL_SERVER_HOST},{self.SQL_SERVER_PORT}",
+            f"DATABASE={esc(self.SQL_SERVER_DATABASE)}",
+            f"UID={esc(self.SQL_SERVER_USER)}",
+            f"PWD={esc(self.SQL_SERVER_PASSWORD)}",
+            "Encrypt=yes",
+            f"TrustServerCertificate={'yes' if self.SQL_SERVER_TRUST_CERT else 'no'}",
+            "APP=imdb-data-provider",
+        ]
+        return ";".join(parts) + ";"
 
     def get_manifest_path(self) -> Path:
         """Path to manifest.json for ingest metadata (etag/last-modified); stored with downloads."""
         return self.get_tsv_dir() / "manifest.json"
-
-    def get_current_build_file(self) -> Path:
-        """Path to current_build.txt (fallback when symlink not used)."""
-        return self._meta() / "current_build.txt"
-
-    def get_current_parquet_path(self) -> Path | None:
-        """Resolve path to current parquet build (symlink or current_build.txt)."""
-        current = self.get_current_link()
-        if current.exists():
-            if current.is_symlink():
-                return current.resolve()
-            return current
-        current_file = self.get_current_build_file()
-        if current_file.exists():
-            return Path(current_file.read_text(encoding="utf-8").strip())
-        return None
 
     def get_tsv_dir(self) -> Path:
         """Directory where .tsv.gz files are kept (downloads)."""
@@ -101,7 +104,7 @@ class Settings(BaseSettings):
         return self.DATA_DIR / "tsv"
 
     def get_tmp_dir(self) -> Path:
-        """Staging/temp directory for ingest (atomic promote to parquet_builds)."""
+        """Scratch directory for ingest (bcp load files, error files)."""
         return self.TMP_DIR if self.TMP_DIR is not None else self.DATA_DIR / "tmp"
 
     def get_ingest_lock_path(self) -> Path:

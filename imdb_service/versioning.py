@@ -1,6 +1,6 @@
 """
 Dataset version file (dataset_version.json) and per-worker version watcher.
-Workers poll the version file; on change they clear caches and reload (no persistent DuckDB).
+Workers poll the version file; on change they clear their caches (data itself is in SQL Server).
 """
 
 import asyncio
@@ -43,7 +43,7 @@ def get_version_id() -> str:
 
 
 def get_build_id() -> str | None:
-    """Current build_id (parquet folder name) if available."""
+    """Current build_id (ingest run id) if available."""
     data = read_version_file()
     if not data:
         return None

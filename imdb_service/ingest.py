@@ -1,21 +1,22 @@
 """
-Nightly ingestion: download IMDb TSV.gz, convert to Parquet, atomic symlink.
-Run: python -m imdb_service.ingest (CLI) or via scheduler (run_ingest_with_lock).
+Nightly ingestion: download changed IMDb TSV.gz files and bulk-load them into the SQL Server
+IMDB database (stage tables, then an atomic swap to dbo; see sqlload.py).
+Run: python -m imdb_service.ingest [--force] (CLI) or via scheduler (run_ingest_with_lock).
 """
 
+import argparse
 import gzip
 import json
 import os
-import shutil
 import sys
 import time
 from pathlib import Path
 
-import duckdb
 import httpx
 from filelock import FileLock, Timeout
 from loguru import logger
 
+from imdb_service import db, sqlload
 from imdb_service.config import get_settings
 from imdb_service.utils import setup_logging
 from imdb_service.versioning import write_version_file
@@ -144,223 +145,89 @@ def run_downloads(settings) -> dict[str, dict]:
     return updated
 
 
-def _tsv_path(tsv_dir: Path, base: str) -> str:
-    return (tsv_dir / f"{base}.tsv.gz").as_posix()
-
-
-def convert_to_parquet(settings, build_dir: Path) -> None:
-    tsv_dir = settings.get_tsv_dir()
-    conn = duckdb.connect(":memory:")
-
-    # Common CSV read options for IMDb TSV
-    opts = "delim='\\t', header=true, nullstr='\\\\N', compression='gzip'"
-
-    def read_table(name: str) -> str:
-        path = _tsv_path(tsv_dir, name)
-        if not Path(path).exists():
-            raise FileNotFoundError(path)
-        return f"read_csv_auto('{path}', {opts})"
-
-    # --- title.basics ---
-    logger.info("Converting title.basics ...")
-    conn.execute(f"""
-        CREATE TABLE basics AS
-        SELECT
-            tconst,
-            titleType,
-            primaryTitle,
-            originalTitle,
-            CAST(COALESCE("isAdult", '0') AS VARCHAR) IN ('1', 'true', 'True') AS isAdult,
-            try_cast("startYear" AS INTEGER) AS startYear,
-            try_cast("endYear" AS INTEGER) AS endYear,
-            try_cast("runtimeMinutes" AS INTEGER) AS runtimeMinutes,
-            list_transform(
-                list_filter(split(COALESCE(genres, ''), ','), x -> length(trim(x)) > 0),
-                x -> trim(x)
-            ) AS genres
-        FROM {read_table('title.basics')}
-    """)
-    conn.execute(f"COPY basics TO '{(build_dir / "title_basics.parquet").as_posix()}' (FORMAT PARQUET)")
-    conn.execute("DROP TABLE basics")
-    logger.info("title_basics.parquet written")
-
-    # --- title.ratings ---
-    logger.info("Converting title.ratings ...")
-    conn.execute(f"""
-        CREATE TABLE ratings AS
-        SELECT
-            tconst,
-            try_cast(averageRating AS DOUBLE) AS averageRating,
-            try_cast(numVotes AS INTEGER) AS numVotes
-        FROM {read_table('title.ratings')}
-    """)
-    conn.execute(f"COPY ratings TO '{(build_dir / "title_ratings.parquet").as_posix()}' (FORMAT PARQUET)")
-    conn.execute("DROP TABLE ratings")
-    logger.info("title_ratings.parquet written")
-
-    # --- title.principals ---
-    logger.info("Converting title.principals ...")
-    conn.execute(f"""
-        CREATE TABLE principals AS
-        SELECT
-            tconst,
-            try_cast(ordering AS INTEGER) AS ordering,
-            nconst,
-            category,
-            job,
-            characters
-        FROM {read_table('title.principals')}
-    """)
-    conn.execute(f"COPY principals TO '{(build_dir / "title_principals.parquet").as_posix()}' (FORMAT PARQUET)")
-    conn.execute("DROP TABLE principals")
-    logger.info("title_principals.parquet written")
-
-    # --- title.crew ---
-    logger.info("Converting title.crew ...")
-    conn.execute(f"""
-        CREATE TABLE crew AS
-        SELECT
-            tconst,
-            directors,
-            writers
-        FROM {read_table('title.crew')}
-    """)
-    conn.execute(f"COPY crew TO '{(build_dir / "title_crew.parquet").as_posix()}' (FORMAT PARQUET)")
-    conn.execute("DROP TABLE crew")
-    logger.info("title_crew.parquet written")
-
-    # --- title.episode ---
-    logger.info("Converting title.episode ...")
-    conn.execute(f"""
-        CREATE TABLE episode AS
-        SELECT
-            tconst,
-            parentTconst,
-            try_cast("seasonNumber" AS INTEGER) AS "seasonNumber",
-            try_cast("episodeNumber" AS INTEGER) AS "episodeNumber"
-        FROM {read_table('title.episode')}
-    """)
-    conn.execute(f"COPY episode TO '{(build_dir / "title_episode.parquet").as_posix()}' (FORMAT PARQUET)")
-    conn.execute("DROP TABLE episode")
-    logger.info("title_episode.parquet written")
-
-    # --- name.basics ---
-    logger.info("Converting name.basics ...")
-    conn.execute(f"""
-        CREATE TABLE names AS
-        SELECT
-            nconst,
-            primaryName,
-            try_cast("birthYear" AS INTEGER) AS "birthYear",
-            try_cast("deathYear" AS INTEGER) AS "deathYear",
-            list_transform(
-                list_filter(split(COALESCE("primaryProfession", ''), ','), x -> length(trim(x)) > 0),
-                x -> trim(x)
-            ) AS "primaryProfession",
-            "knownForTitles"
-        FROM {read_table('name.basics')}
-    """)
-    conn.execute(f"COPY names TO '{(build_dir / "name_basics.parquet").as_posix()}' (FORMAT PARQUET)")
-    conn.execute("DROP TABLE names")
-    logger.info("name_basics.parquet written")
-
-    # --- title.akas (optional) ---
-    if settings.ENABLE_AKAS and (tsv_dir / f"{IMDB_AKAS}.tsv.gz").exists():
-        logger.info("Converting title.akas ...")
-        conn.execute(f"""
-            CREATE TABLE akas AS
-        SELECT
-            titleId,
-            try_cast(ordering AS INTEGER) AS ordering,
-                title,
-                region,
-                language,
-                types,
-                attributes,
-                CAST(COALESCE("isOriginalTitle", '0') AS VARCHAR) IN ('1', 'true', 'True') AS isOriginalTitle
-            FROM {read_table(IMDB_AKAS)}
-        """)
-        conn.execute(f"COPY akas TO '{(build_dir / "title_akas.parquet").as_posix()}' (FORMAT PARQUET)")
-        conn.execute("DROP TABLE akas")
-        logger.info("title_akas.parquet written")
-
-    # --- Serving: title_details = title_basics + title_ratings ---
-    logger.info("Building title_details.parquet ...")
-    conn.execute(f"""
-        CREATE TABLE title_details AS
-        SELECT
-            b.tconst,
-            b.titleType,
-            b.primaryTitle,
-            b.originalTitle,
-            b.isAdult,
-            b.startYear,
-            b.endYear,
-            b.runtimeMinutes,
-            b.genres,
-            r.averageRating,
-            r.numVotes
-        FROM read_parquet('{(build_dir / "title_basics.parquet").as_posix()}') b
-        LEFT JOIN read_parquet('{(build_dir / "title_ratings.parquet").as_posix()}') r ON b.tconst = r.tconst
-    """)
-    conn.execute(f"COPY title_details TO '{(build_dir / "title_details.parquet").as_posix()}' (FORMAT PARQUET)")
-    conn.execute("DROP TABLE title_details")
-    logger.info("title_details.parquet written")
-
-    conn.close()
-
-
-def atomic_symlink(settings, build_dir: Path) -> None:
-    """Point current (symlink or current_build.txt) to the given build dir. Uses META_DIR when set."""
-    current = settings.get_current_link()
-    meta = settings._meta()
-    meta.mkdir(parents=True, exist_ok=True)
-    build_path = build_dir.absolute()
-    temp_link = meta / "current_tmp"
-    if temp_link.exists():
-        temp_link.unlink()
-    try:
-        os.symlink(build_path, temp_link)
-        temp_link.replace(current)
-    except OSError:
-        # Windows/some hosts: symlink not available; fallback: write current_build.txt
-        current_file = settings.get_current_build_file()
-        current_file.write_text(str(build_path), encoding="utf-8")
-        if temp_link.exists():
-            temp_link.unlink()
-
-
-def run_ingest_core(settings):
+def run_ingest_core(settings, force: bool = False) -> tuple[str, dict, int] | None:
     """
-    Download, convert to Parquet in a staging folder, then atomically promote
-    to parquet_builds. Does NOT switch current or write version file (caller does that).
-    Returns (build_name: str, source_meta: dict).
+    Download changed files, load them into SQL Server stage tables, index, and swap
+    them live. Returns (build_id, source_meta, run_id), or None if skipped because nothing
+    changed since the last successful load. The caller writes the version file and then
+    syncs the search table.
     """
     settings.get_tsv_dir().mkdir(parents=True, exist_ok=True)
     settings.get_tmp_dir().mkdir(parents=True, exist_ok=True)
-    settings.get_parquet_dir().mkdir(parents=True, exist_ok=True)
     settings._meta().mkdir(parents=True, exist_ok=True)
 
-    source_meta = run_downloads(settings)
+    source_files = run_downloads(settings)
+    source_meta = {"files": source_files}
+    build_id = time.strftime("%Y%m%d_%H%M%S")
 
-    build_name = time.strftime("%Y%m%d_%H%M%S")
-    # Build in TMP_DIR so parquet_builds only ever sees complete builds (atomic promote)
-    build_dir_staging = settings.get_tmp_dir() / build_name
-    build_dir_staging.mkdir(parents=True, exist_ok=True)
-    convert_to_parquet(settings, build_dir_staging)
+    conn = db.connect(autocommit=True, query_timeout=0)
+    try:
+        sqlload.prepare_database(conn)
+        if not force and sqlload.live_data_present(conn) and sqlload.last_successful_source(conn) == source_meta:
+            logger.info("IMDb files unchanged since last successful load; skipping (use --force to reload)")
+            if not sqlload.search_table_ready(conn):
+                _sync_search(conn, run_id=None)
+            return None
 
-    # Promote to parquet_builds (move is atomic on same filesystem; copy+rm on cross-mount)
-    final_dir = settings.get_parquet_dir() / build_name
-    shutil.move(str(build_dir_staging), str(final_dir))
-    return build_name, {"files": source_meta}
+        run_id = sqlload.start_run(conn, build_id, source_meta)
+        try:
+            sqlload.load_into_stage(settings, conn)
+            counts = sqlload.build_live_tables(conn)
+            logger.info("stage row counts: " + ", ".join(f"{k}={v:,}" for k, v in counts.items()))
+            if not force:
+                sqlload.check_counts(conn, counts, settings.ENABLE_AKAS)
+            sqlload.swap_live(conn)
+        except BaseException as e:
+            try:
+                sqlload.finish_run(conn, run_id, "failed", error=str(e)[:4000])
+            except Exception:
+                logger.warning("could not record failed ingest run")
+            raise
+        sqlload.finish_run(conn, run_id, "success", counts=counts)
+        return build_id, source_meta, run_id
+    finally:
+        conn.close()
 
 
-def run_ingest_with_lock() -> None:
+def _sync_search(conn=None, run_id: int | None = None) -> None:
+    """Update the full-text search table. A failure here leaves the new data live (search is
+    just a day behind) and is retried by the next ingest, so it is logged, not raised."""
+    own = conn is None
+    try:
+        if own:
+            conn = db.connect(autocommit=True, query_timeout=0)
+        sqlload.sync_search(conn)
+    except Exception as e:
+        logger.exception(f"search table sync failed (data is live; search may be stale until next ingest): {e}")
+        if run_id is not None:
+            try:
+                sqlload.note_run_error(conn, run_id, f"search sync failed: {e}"[:4000])
+            except Exception:
+                pass
+    finally:
+        if own and conn is not None:
+            conn.close()
+
+
+def run_search_sync(settings) -> None:
+    """Only (re)build / MERGE the full-text search table from the live tables."""
+    conn = db.connect(autocommit=True, query_timeout=0)
+    try:
+        sqlload.prepare_database(conn)
+        if not sqlload.live_data_present(conn):
+            raise RuntimeError("no live data loaded yet; run a full ingest first")
+        sqlload.sync_search(conn)
+    finally:
+        conn.close()
+
+
+def run_ingest_with_lock(force: bool = False, search_only: bool = False) -> bool:
     """
-    Run ingest guarded by cross-process file lock (DATA_DIR/ingest.lock).
+    Run ingest guarded by cross-process file lock (META_DIR/ingest.lock).
     Non-blocking: if lock held, log and skip. Stale lock (older than
     INGEST_LOCK_STALE_SECONDS) may be taken over.
-    On success: atomic switch data/current, then write dataset_version.json.
+    On success: tables already swapped live in SQL Server; then write dataset_version.json
+    so every worker clears its caches. Returns False if the ingest failed.
     """
     settings = get_settings()
     lock_path = settings.get_ingest_lock_path()
@@ -390,24 +257,34 @@ def run_ingest_with_lock() -> None:
                     pass
                 if not try_acquire():
                     logger.info(f"ingest skipped due to lock after stale takeover attempt (PID={pid})")
-                    return
+                    return True
             else:
                 logger.info(f"ingest skipped due to lock (PID={pid})")
-                return
+                return True
         except OSError:
             logger.info(f"ingest skipped due to lock (PID={pid})")
-            return
+            return True
 
     try:
         logger.info(f"ingest lock acquired by PID={pid}")
         t0 = time.perf_counter()
-        build_name, source_meta = run_ingest_core(settings)
-        atomic_symlink(settings, settings.get_parquet_dir() / build_name)
-        write_version_file(build_name, source_meta)
-        elapsed = time.perf_counter() - t0
-        logger.info(f"Ingest completed in {elapsed:.1f}s. Current -> {build_name}")
+        if search_only:
+            run_search_sync(settings)
+            logger.info(f"Search sync completed in {(time.perf_counter() - t0) / 60:.1f} min")
+            return True
+        result = run_ingest_core(settings, force=force)
+        if result is None:
+            return True
+        build_id, source_meta, run_id = result
+        # Version file first: API workers clear their caches as soon as the new data is live
+        write_version_file(build_id, source_meta)
+        logger.info(f"Data live after {(time.perf_counter() - t0) / 60:.1f} min. Live build -> {build_id}")
+        _sync_search(run_id=run_id)
+        logger.info(f"Ingest completed in {(time.perf_counter() - t0) / 60:.1f} min")
+        return True
     except Exception as e:
         logger.exception(f"Ingest failed: {e}")
+        return False
     finally:
         try:
             lock.release()
@@ -415,13 +292,18 @@ def run_ingest_with_lock() -> None:
             pass
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint: run ingest (with lock) and exit."""
+    parser = argparse.ArgumentParser(prog="python -m imdb_service.ingest", description=__doc__)
+    parser.add_argument("--force", action="store_true",
+                        help="reload even if the IMDb files are unchanged, and skip the row-count sanity check")
+    parser.add_argument("--search-only", action="store_true",
+                        help="only build/update the full-text search table from the data already loaded")
+    args = parser.parse_args(argv)
     settings = get_settings()
     setup_logging(settings.LOG_DIR, console=True)
     try:
-        run_ingest_with_lock()
-        return 0
+        return 0 if run_ingest_with_lock(force=args.force, search_only=args.search_only) else 1
     except Exception as e:
         logger.exception(f"Ingest failed: {e}")
         return 1

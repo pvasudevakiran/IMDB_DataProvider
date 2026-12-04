@@ -1,46 +1,187 @@
 """
-DuckDB read-only connection and views over Parquet under data/current.
-All queries are parameterized.
+SQL Server access (pyodbc) for the API: a small per-process connection pool and the
+parameterized read queries.
+
+ID / code columns are VARCHAR while pyodbc sends Python str as NVARCHAR; every such
+parameter is CAST to VARCHAR so SQL Server can seek the index instead of converting
+the column row by row.
 """
 
-from pathlib import Path
-from typing import Any
+import queue
+import re
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator
 
-import duckdb
+import pyodbc
+from loguru import logger
 
 from imdb_service.config import get_settings
 
+ID = "CAST(? AS VARCHAR(16))"
+CODE = "CAST(? AS VARCHAR(64))"
 
-def _parquet_path(base: Path, name: str) -> str:
-    return (base / name).as_posix()
+# Connections idle longer than this are checked with SELECT 1 before reuse
+# (SQL Server restarts / network blips otherwise surface as a failed request).
+_VALIDATE_AFTER_IDLE_SEC = 30.0
 
 
-def get_connection():
-    """Return a DuckDB connection with views over the current parquet build."""
+class DatabaseUnavailable(RuntimeError):
+    """SQL Server could not be reached or rejected the login."""
+
+
+class DataNotLoaded(RuntimeError):
+    """The IMDB database is reachable but the tables have not been loaded yet."""
+
+
+_pool: "queue.LifoQueue[tuple[pyodbc.Connection, float]] | None" = None
+_pool_lock = threading.Lock()
+
+
+def _get_pool() -> "queue.LifoQueue[tuple[pyodbc.Connection, float]]":
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                _pool = queue.LifoQueue(maxsize=get_settings().SQL_POOL_SIZE)
+    return _pool
+
+
+def connect(autocommit: bool = True, query_timeout: int | None = None) -> pyodbc.Connection:
+    """Open a new connection (used directly by ingest; the API goes through connection())."""
     settings = get_settings()
-    base = settings.get_current_parquet_path()
-    if not base or not base.exists():
-        return None
-
-    # In-memory DB cannot be read_only; we only attach read-only parquet views
-    conn = duckdb.connect(":memory:")
-
-    # Views over parquet files
-    conn.execute(f"CREATE VIEW v_title_basics AS SELECT * FROM read_parquet('{_parquet_path(base, 'title_basics.parquet')}')")
-    conn.execute(f"CREATE VIEW v_title_ratings AS SELECT * FROM read_parquet('{_parquet_path(base, 'title_ratings.parquet')}')")
-    conn.execute(f"CREATE VIEW v_title_principals AS SELECT * FROM read_parquet('{_parquet_path(base, 'title_principals.parquet')}')")
-    conn.execute(f"CREATE VIEW v_title_crew AS SELECT * FROM read_parquet('{_parquet_path(base, 'title_crew.parquet')}')")
-    conn.execute(f"CREATE VIEW v_title_episode AS SELECT * FROM read_parquet('{_parquet_path(base, 'title_episode.parquet')}')")
-    conn.execute(f"CREATE VIEW v_name_basics AS SELECT * FROM read_parquet('{_parquet_path(base, 'name_basics.parquet')}')")
-    conn.execute(f"CREATE VIEW v_title_details AS SELECT * FROM read_parquet('{_parquet_path(base, 'title_details.parquet')}')")
-
-    akas_path = base / "title_akas.parquet"
-    if akas_path.exists():
-        conn.execute(f"CREATE VIEW v_title_akas AS SELECT * FROM read_parquet('{_parquet_path(base, 'title_akas.parquet')}')")
-    else:
-        conn.execute("CREATE VIEW v_title_akas AS SELECT NULL::VARCHAR titleId, NULL::INT ordering, NULL::VARCHAR title, NULL::VARCHAR region, NULL::VARCHAR language, NULL::VARCHAR types, NULL::VARCHAR attributes, NULL::BOOLEAN isOriginalTitle WHERE FALSE")
-
+    try:
+        conn = pyodbc.connect(settings.odbc_connection_string(), autocommit=autocommit, timeout=10)
+    except pyodbc.Error as e:
+        raise DatabaseUnavailable(_short_error(e)) from e
+    conn.timeout = settings.SQL_QUERY_TIMEOUT if query_timeout is None else query_timeout
     return conn
+
+
+def _short_error(e: Exception) -> str:
+    # pyodbc messages repeat the driver prefix; the last bracketed part is the useful bit
+    msg = str(e.args[1] if len(e.args) > 1 else e)
+    return msg.split("]")[-1].strip() or msg
+
+
+def _is_alive(conn: pyodbc.Connection) -> bool:
+    try:
+        conn.execute("SELECT 1").fetchone()
+        return True
+    except pyodbc.Error:
+        return False
+
+
+@contextmanager
+def connection() -> Iterator[pyodbc.Connection]:
+    """Borrow a pooled connection; returned to the pool unless a database error occurred."""
+    pool = _get_pool()
+    conn = None
+    while conn is None:
+        try:
+            candidate, last_used = pool.get_nowait()
+        except queue.Empty:
+            conn = connect()
+            break
+        if time.monotonic() - last_used < _VALIDATE_AFTER_IDLE_SEC or _is_alive(candidate):
+            conn = candidate
+        else:
+            _close_quietly(candidate)
+
+    healthy = True
+    try:
+        yield conn
+    except pyodbc.Error as e:
+        healthy = False
+        if _is_missing_object(e):
+            raise DataNotLoaded("IMDb tables not loaded yet. Run ingest first.") from e
+        raise
+    except BaseException:
+        healthy = False
+        raise
+    finally:
+        if healthy:
+            try:
+                pool.put_nowait((conn, time.monotonic()))
+            except queue.Full:
+                _close_quietly(conn)
+        else:
+            _close_quietly(conn)
+
+
+def close_pool() -> None:
+    """Close idle pooled connections (API shutdown)."""
+    pool = _pool
+    if pool is None:
+        return
+    while True:
+        try:
+            conn, _ = pool.get_nowait()
+        except queue.Empty:
+            return
+        _close_quietly(conn)
+
+
+def _close_quietly(conn: pyodbc.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _is_missing_object(e: pyodbc.Error) -> bool:
+    # 42S02 = "Invalid object name" (table does not exist yet)
+    return bool(e.args) and e.args[0] == "42S02"
+
+
+def _rows(cur: pyodbc.Cursor) -> list[dict[str, Any]]:
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def _one(cur: pyodbc.Cursor) -> dict[str, Any] | None:
+    row = cur.fetchone()
+    if row is None:
+        return None
+    return dict(zip([d[0] for d in cur.description], row))
+
+
+def _like_escape(s: str) -> str:
+    """Escape LIKE wildcards so user input matches literally."""
+    return s.replace("[", "[[]").replace("%", "[%]").replace("_", "[_]")
+
+
+# --- Status ---
+
+def data_status() -> dict[str, Any]:
+    """For /health: is SQL Server reachable, and are the live tables loaded?"""
+    try:
+        with connection() as conn:
+            row = conn.execute(
+                """
+                IF OBJECT_ID(N'dbo.title_details', N'U') IS NULL
+                    SELECT CAST(0 AS BIT) AS loaded
+                ELSE
+                    SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM dbo.title_details) THEN 1 ELSE 0 END AS BIT) AS loaded
+                """
+            ).fetchone()
+            fts = conn.execute(
+                """
+                SELECT OBJECTPROPERTY(OBJECT_ID(N'dbo.title_search', N'U'), 'TableHasActiveFulltextIndex'),
+                       CAST(OBJECTPROPERTYEX(OBJECT_ID(N'dbo.title_search', N'U'), 'TableFulltextPopulateStatus') AS INT)  -- sql_variant: pyodbc can't read it
+                """
+            ).fetchone()
+            if not fts or fts[0] != 1:
+                search_index = "missing"
+            elif fts[1] == 1:
+                search_index = "populating"
+            else:
+                search_index = "ready"
+            return {"database": "ok", "data_loaded": bool(row[0]), "search_index": search_index}
+    except (DatabaseUnavailable, pyodbc.Error) as e:
+        logger.warning(f"health: database check failed: {e}")
+        return {"database": "unavailable", "data_loaded": False, "search_index": "unknown"}
 
 
 def get_dataset_version() -> str | None:
@@ -52,186 +193,249 @@ def get_dataset_version() -> str | None:
 
 # --- Parameterized query helpers ---
 
+_FTS_CHECK_INTERVAL_SEC = 60.0
+_fts_state: tuple[bool, float] = (False, -_FTS_CHECK_INTERVAL_SEC)
+_WORD = re.compile(r"\w+")
+
+
+def _fulltext_ready(conn: pyodbc.Connection) -> bool:
+    """dbo.title_search has an active full-text index that is not in its initial full population."""
+    global _fts_state
+    ready, checked = _fts_state
+    if time.monotonic() - checked < _FTS_CHECK_INTERVAL_SEC:
+        return ready
+    row = conn.execute(
+        """
+        SELECT OBJECTPROPERTY(OBJECT_ID(N'dbo.title_search', N'U'), 'TableHasActiveFulltextIndex'),
+               CAST(OBJECTPROPERTYEX(OBJECT_ID(N'dbo.title_search', N'U'), 'TableFulltextPopulateStatus') AS INT)  -- sql_variant: pyodbc can't read it
+        """
+    ).fetchone()
+    # PopulateStatus 1 = full population in progress (index incomplete)
+    ready = bool(row and row[0] == 1 and row[1] != 1)
+    _fts_state = (ready, time.monotonic())
+    return ready
+
+
+def _fulltext_query(words: list[str]) -> str:
+    """
+    Every word as a prefix term, all required: 'dark knight' -> '"dark*" AND "knight*"'.
+    One-letter words ('s' in "schindler's list", 'x' in "x-men") expand to a huge share of the
+    index as prefixes, so they are left out when longer words exist; ranking still compares
+    the whole query against each candidate title.
+    """
+    longer = [w for w in words if len(w) > 1]
+    return " AND ".join(f'"{w[:64]}*"' for w in (longer or words)[:16])
+
+
 def search(
-    conn: duckdb.DuckDBPyConnection,
+    conn: pyodbc.Connection,
     q: str,
     year: int | None,
     title_type: str | None,
     limit: int,
     include_akas: bool,
 ) -> list[dict[str, Any]]:
-    """Search titles; optional year/type filter; optional akas. Match: exact > prefix > contains; sort by score, numVotes, averageRating, startYear."""
+    """
+    Search titles; optional year/type filter; optional akas.
+    Rank: exact title (3) > title prefix (2) > title contains query (1) > other match (0),
+    then numVotes, averageRating, startYear (desc). Matches only via an alternate title
+    (include_akas) rank 0.
+
+    Candidates come from the full-text index on dbo.title_search: every query word must start
+    a word of the title ("dark kni" matches "The Dark Knight"; accents are ignored). Until that
+    index is built, or for queries without word characters, falls back to a substring scan.
+    """
     q_clean = q.strip().lower() if q else ""
     if not q_clean:
         return []
+    words = _WORD.findall(q_clean)
+    if words and _fulltext_ready(conn):
+        return _search_fulltext(conn, q_clean, words, year, title_type, limit, include_akas)
+    return _search_like(conn, q_clean, year, title_type, limit, include_akas)
 
-    # Build WHERE for type and year
-    type_filter = ""
+
+def _type_year_filters(title_type: str | None, year: int | None) -> tuple[str, list[Any]]:
+    filters = ""
+    params: list[Any] = []
     if title_type and title_type != "any":
-        type_filter = f" AND d.titleType = ?"
-    year_filter = " AND d.startYear = ?" if year is not None else ""
-
-    # Match condition: primary/original title or (when include_akas) aka title
-    aka_cond = ""
-    if include_akas:
-        aka_cond = " OR d.tconst IN (SELECT titleId FROM v_title_akas WHERE lower(title) LIKE ?)"
-
-    # Use v_title_details (basics + ratings)
-    sql = f"""
-        SELECT d.tconst, d.titleType, d.primaryTitle, d.startYear, d.genres, d.averageRating, d.numVotes,
-               CASE
-                 WHEN lower(d.primaryTitle) = ? OR lower(d.originalTitle) = ? THEN 3
-                 WHEN lower(d.primaryTitle) LIKE ? OR lower(d.originalTitle) LIKE ? THEN 2
-                 WHEN lower(d.primaryTitle) LIKE ? OR lower(d.originalTitle) LIKE ? THEN 1
-                 ELSE 0
-               END AS match_score
-        FROM v_title_details d
-        WHERE (
-            lower(d.primaryTitle) LIKE ? OR lower(d.originalTitle) LIKE ? {{aka_cond}}
-        )
-        {{type_filter}}
-        {{year_filter}}
-        ORDER BY match_score DESC, d.numVotes DESC NULLS LAST, d.averageRating DESC NULLS LAST, d.startYear DESC NULLS LAST
-        LIMIT ?
-    """.replace("{aka_cond}", aka_cond).replace("{type_filter}", type_filter).replace("{year_filter}", year_filter)
-
-    like_contains = f"%{q_clean}%"
-    like_prefix = f"{q_clean}%"
-
-    params: list[Any] = [q_clean, q_clean, like_prefix, like_prefix, like_contains, like_contains, like_contains, like_contains]
-    if include_akas:
-        params.append(like_contains)
-    if title_type and title_type != "any":
+        filters += f" AND d.titleType = {CODE}"
         params.append(title_type)
     if year is not None:
+        filters += " AND d.startYear = ?"
         params.append(year)
-    params.append(limit)
-
-    cur = conn.execute(sql, params)
-    columns = [d[0] for d in cur.description]
-    result = cur.fetchall()
-    return [dict(zip(columns, row)) for row in result]
+    return filters, params
 
 
-def get_title(conn: duckdb.DuckDBPyConnection, tconst: str) -> dict[str, Any] | None:
+def _search_fulltext(
+    conn: pyodbc.Connection, q_clean: str, words: list[str], year: int | None,
+    title_type: str | None, limit: int, include_akas: bool,
+) -> list[dict[str, Any]]:
+    like_contains = f"%{_like_escape(q_clean)}%"
+    like_prefix = f"{_like_escape(q_clean)}%"
+    filters, filter_params = _type_year_filters(title_type, year)
+    aka_filter = "" if include_akas else " AND s.is_aka = 0"
+    sql = f"""
+        WITH m AS (
+            SELECT s.tconst,
+                   MAX(CASE
+                         WHEN s.is_aka = 1 THEN 0
+                         WHEN s.title = ? THEN 3
+                         WHEN s.title LIKE ? THEN 2
+                         WHEN s.title LIKE ? THEN 1
+                         ELSE 0
+                       END) AS match_score
+            -- NOLOCK: the nightly MERGE must not block searches; a dirty read here only means
+            -- a just-added/removed title shows up a few minutes early or late.
+            FROM dbo.title_search s WITH (NOLOCK)
+            WHERE CONTAINS(s.title, ?){aka_filter}
+            GROUP BY s.tconst
+        )
+        SELECT TOP (?) d.tconst, d.titleType, d.primaryTitle, d.startYear, d.genres, d.averageRating, d.numVotes,
+               m.match_score
+        FROM m
+        JOIN dbo.title_details d ON d.tconst = m.tconst
+        WHERE 1 = 1 {filters}
+        ORDER BY m.match_score DESC, d.numVotes DESC, d.averageRating DESC, d.startYear DESC, d.tconst
+    """
+    params: list[Any] = [q_clean, like_prefix, like_contains, _fulltext_query(words), limit, *filter_params]
+    return _rows(conn.execute(sql, params))
+
+
+def _search_like(
+    conn: pyodbc.Connection, q_clean: str, year: int | None,
+    title_type: str | None, limit: int, include_akas: bool,
+) -> list[dict[str, Any]]:
+    """Substring scan (the original semantics). Slow on a cold cache; fallback only."""
+    like_contains = f"%{_like_escape(q_clean)}%"
+    like_prefix = f"{_like_escape(q_clean)}%"
+    filters, filter_params = _type_year_filters(title_type, year)
+
+    akas_union = ""
+    akas_params: list[Any] = []
+    if include_akas:
+        akas_union = "UNION SELECT a.titleId FROM dbo.title_akas a WHERE a.title_lc LIKE ?"
+        akas_params.append(like_contains)
+
+    # Candidates by lower-cased title (binary collation), then rank. Filters are applied to the
+    # title candidates (index seek on titleType/startYear) and again to aka-only matches.
+    sql = f"""
+        WITH cand AS (
+            SELECT d.tconst FROM dbo.title_details d
+            WHERE (d.primaryTitle_lc LIKE ? OR d.originalTitle_lc LIKE ?) {filters}
+            {akas_union}
+        )
+        SELECT TOP (?) d.tconst, d.titleType, d.primaryTitle, d.startYear, d.genres, d.averageRating, d.numVotes,
+               CASE
+                 WHEN d.primaryTitle_lc = ? OR d.originalTitle_lc = ? THEN 3
+                 WHEN d.primaryTitle_lc LIKE ? OR d.originalTitle_lc LIKE ? THEN 2
+                 WHEN d.primaryTitle_lc LIKE ? OR d.originalTitle_lc LIKE ? THEN 1
+                 ELSE 0
+               END AS match_score
+        FROM cand c
+        JOIN dbo.title_details d ON d.tconst = c.tconst
+        WHERE 1 = 1 {filters}
+        ORDER BY match_score DESC, d.numVotes DESC, d.averageRating DESC, d.startYear DESC
+    """
+    params: list[Any] = [like_contains, like_contains, *filter_params, *akas_params,
+                         limit,
+                         q_clean, q_clean, like_prefix, like_prefix, like_contains, like_contains,
+                         *filter_params]
+    return _rows(conn.execute(sql, params))
+
+
+def get_title(conn: pyodbc.Connection, tconst: str) -> dict[str, Any] | None:
     """Get title basics + ratings + crew (directors, writers)."""
-    row = conn.execute(
-        """
+    return _one(conn.execute(
+        f"""
         SELECT d.tconst, d.titleType, d.primaryTitle, d.originalTitle, d.isAdult, d.startYear, d.endYear,
                d.runtimeMinutes, d.genres, d.averageRating, d.numVotes, c.directors, c.writers
-        FROM v_title_details d
-        LEFT JOIN v_title_crew c ON d.tconst = c.tconst
-        WHERE d.tconst = ?
+        FROM dbo.title_details d
+        LEFT JOIN dbo.title_crew c ON d.tconst = c.tconst
+        WHERE d.tconst = {ID}
         """,
         [tconst],
-    ).fetchone()
-    if not row:
-        return None
-    cols = ["tconst", "titleType", "primaryTitle", "originalTitle", "isAdult", "startYear", "endYear",
-            "runtimeMinutes", "genres", "averageRating", "numVotes", "directors", "writers"]
-    return dict(zip(cols, row))
+    ))
 
 
-def get_episodes_for_series(conn: duckdb.DuckDBPyConnection, tconst: str, season: int | None, limit: int, offset: int) -> tuple[list[dict], int]:
+def get_episodes_for_series(conn: pyodbc.Connection, tconst: str, season: int | None, limit: int, offset: int) -> tuple[list[dict], int]:
     """Episodes for a series; optional season filter. Returns (rows, total)."""
-    count_sql = """
-        SELECT COUNT(*) FROM v_title_episode e
-        WHERE e.parentTconst = ?
-    """
-    params_count: list[Any] = [tconst]
-    if season is not None:
-        count_sql = "SELECT COUNT(*) FROM v_title_episode e WHERE e.parentTconst = ? AND e.seasonNumber = ?"
-        params_count.append(season)
-
-    total = conn.execute(count_sql, params_count).fetchone()[0]
-
-    sql = """
-        SELECT e.tconst, e.seasonNumber, e.episodeNumber, b.primaryTitle, b.startYear, b.runtimeMinutes
-        FROM v_title_episode e
-        LEFT JOIN v_title_basics b ON e.tconst = b.tconst
-        WHERE e.parentTconst = ?
-    """
+    where = f"e.parentTconst = {ID}"
     params: list[Any] = [tconst]
     if season is not None:
-        sql += " AND e.seasonNumber = ?"
+        where += " AND e.seasonNumber = ?"
         params.append(season)
-    sql += " ORDER BY e.seasonNumber ASC NULLS LAST, e.episodeNumber ASC NULLS LAST LIMIT ? OFFSET ?"
-    params.extend([limit, offset])
 
-    rows = conn.execute(sql, params).fetchall()
-    cols = ["tconst", "seasonNumber", "episodeNumber", "primaryTitle", "startYear", "runtimeMinutes"]
-    return [dict(zip(cols, r)) for r in rows], total
+    total = conn.execute(f"SELECT COUNT(*) FROM dbo.title_episode e WHERE {where}", params).fetchone()[0]
+
+    rows = _rows(conn.execute(
+        f"""
+        SELECT e.tconst, e.seasonNumber, e.episodeNumber, d.primaryTitle, d.startYear, d.runtimeMinutes
+        FROM dbo.title_episode e
+        LEFT JOIN dbo.title_details d ON e.tconst = d.tconst
+        WHERE {where}
+        ORDER BY CASE WHEN e.seasonNumber IS NULL THEN 1 ELSE 0 END, e.seasonNumber,
+                 CASE WHEN e.episodeNumber IS NULL THEN 1 ELSE 0 END, e.episodeNumber,
+                 e.tconst
+        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        """,
+        [*params, offset, limit],
+    ))
+    return rows, total
 
 
 def get_credits(
-    conn: duckdb.DuckDBPyConnection,
+    conn: pyodbc.Connection,
     tconst: str,
     category: str | None,
     limit: int,
 ) -> list[dict[str, Any]]:
     """Cast/crew for title: principals joined with name_basics."""
-    sql = """
-        SELECT p.ordering, p.nconst, n.primaryName, p.category, p.job, p.characters
-        FROM v_title_principals p
-        JOIN v_name_basics n ON p.nconst = n.nconst
-        WHERE p.tconst = ?
+    sql = f"""
+        SELECT TOP (?) p.ordering, p.nconst, n.primaryName, p.category, p.job, p.characters
+        FROM dbo.title_principals p
+        JOIN dbo.name_basics n ON p.nconst = n.nconst
+        WHERE p.tconst = {ID}
     """
-    params: list[Any] = [tconst]
+    params: list[Any] = [limit, tconst]
     if category:
-        sql += " AND p.category = ?"
+        sql += f" AND p.category = {CODE}"
         params.append(category)
-    sql += " ORDER BY p.ordering ASC LIMIT ?"
-    params.append(limit)
-
-    rows = conn.execute(sql, params).fetchall()
-    cols = ["ordering", "nconst", "primaryName", "category", "job", "characters"]
-    return [dict(zip(cols, r)) for r in rows]
+    sql += " ORDER BY p.ordering ASC"
+    return _rows(conn.execute(sql, params))
 
 
-def get_person(conn: duckdb.DuckDBPyConnection, nconst: str) -> dict[str, Any] | None:
+def get_person(conn: pyodbc.Connection, nconst: str) -> dict[str, Any] | None:
     """Person row plus knownForTitles expanded (basics+ratings)."""
-    row = conn.execute(
-        "SELECT nconst, primaryName, birthYear, deathYear, primaryProfession, knownForTitles FROM v_name_basics WHERE nconst = ?",
+    r = _one(conn.execute(
+        f"SELECT nconst, primaryName, birthYear, deathYear, primaryProfession, knownForTitles "
+        f"FROM dbo.name_basics WHERE nconst = {ID}",
         [nconst],
-    ).fetchone()
-    if not row:
+    ))
+    if not r:
         return None
-    r = dict(zip(["nconst", "primaryName", "birthYear", "deathYear", "primaryProfession", "knownForTitles"], row))
-    # Expand knownForTitles: can be comma-separated tconst list
     kft = r.get("knownForTitles")
-    if not kft:
-        r["knownForTitles_expanded"] = []
-        return r
-    if isinstance(kft, str):
-        tconsts = [x.strip() for x in kft.split(",") if x.strip()]
-    elif isinstance(kft, list):
-        tconsts = list(kft)
-    else:
-        tconsts = []
+    tconsts = [x.strip() for x in kft.split(",") if x.strip()] if isinstance(kft, str) else []
     if not tconsts:
         r["knownForTitles_expanded"] = []
         return r
-    placeholders = ",".join("?" * len(tconsts))
-    details = conn.execute(
-        f"SELECT tconst, primaryTitle, titleType, startYear, averageRating, numVotes FROM v_title_details WHERE tconst IN ({placeholders})",
+    placeholders = ",".join([ID] * len(tconsts))
+    r["knownForTitles_expanded"] = _rows(conn.execute(
+        f"SELECT tconst, primaryTitle, titleType, startYear, averageRating, numVotes "
+        f"FROM dbo.title_details WHERE tconst IN ({placeholders})",
         tconsts,
-    ).fetchall()
-    r["knownForTitles_expanded"] = [
-        dict(zip(["tconst", "primaryTitle", "titleType", "startYear", "averageRating", "numVotes"], d))
-        for d in details
-    ]
+    ))
     return r
 
 
-def get_season_summary(conn: duckdb.DuckDBPyConnection, tconst: str) -> list[dict[str, Any]]:
+def get_season_summary(conn: pyodbc.Connection, tconst: str) -> list[dict[str, Any]]:
     """Count of episodes per season for a series."""
     rows = conn.execute(
-        """
+        f"""
         SELECT seasonNumber, COUNT(*) AS episode_count
-        FROM v_title_episode
-        WHERE parentTconst = ?
+        FROM dbo.title_episode
+        WHERE parentTconst = {ID}
         GROUP BY seasonNumber
-        ORDER BY seasonNumber
+        ORDER BY CASE WHEN seasonNumber IS NULL THEN 1 ELSE 0 END, seasonNumber
         """,
         [tconst],
     ).fetchall()
