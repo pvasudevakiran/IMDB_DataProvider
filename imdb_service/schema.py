@@ -324,25 +324,38 @@ IF NOT EXISTS (SELECT 1 FROM sys.fulltext_catalogs WHERE name = N'{FT_CATALOG}')
     CREATE FULLTEXT CATALOG [{FT_CATALOG}] WITH ACCENT_SENSITIVITY = OFF
 """
 
+SEARCH_NORM = f"{STAGE}.title_search_norm"
 SEARCH_SOURCE = f"{STAGE}.title_search_src"
 
-# Every distinct (tconst, normalized title) of a title in title_details, with its document,
-# ranking inputs and type. A title that is the primary or original title is not an aka,
-# even if it also appears in title.akas.
-BUILD_SEARCH_SOURCE = f"""
-WITH raw AS (
-    SELECT tconst, {_normalize_title_sql('primaryTitle_lc')} AS norm, 0 AS is_aka
+# Step 1: every normalized title (primary, original if different, alternate), as a plain heap.
+# Kept apart from step 2 on purpose: with the regex and the big GROUP BY sort in one
+# statement, SQL Server Express once ran it for 41 h (per-row work slowed ~1000x by memory
+# allocation under the sort's grant) where the same statement had taken 15 min; split, the
+# two steps take ~7 and ~8 min.
+BUILD_SEARCH_NORM = f"""
+SELECT tconst, norm, is_aka
+INTO {SEARCH_NORM}
+FROM (
+    SELECT tconst, {_normalize_title_sql('primaryTitle_lc')} AS norm, CAST(0 AS TINYINT) AS is_aka
     FROM {LIVE}.title_details WHERE primaryTitle_lc IS NOT NULL
     UNION ALL
-    SELECT tconst, {_normalize_title_sql('originalTitle_lc')}, 0
+    SELECT tconst, {_normalize_title_sql('originalTitle_lc')}, CAST(0 AS TINYINT)
     FROM {LIVE}.title_details
     WHERE originalTitle_lc IS NOT NULL AND (primaryTitle_lc IS NULL OR originalTitle_lc <> primaryTitle_lc)
     UNION ALL
-    SELECT titleId, {_normalize_title_sql('title_lc')}, 1
+    SELECT titleId, {_normalize_title_sql('title_lc')}, CAST(1 AS TINYINT)
     FROM {LIVE}.title_akas WHERE title_lc IS NOT NULL
-), titles AS (
+) raw
+WHERE norm <> N''
+"""
+
+# Step 2: every distinct (tconst, normalized title) of a title in title_details, with its
+# document, ranking inputs and type. A title that is the primary or original title is not an
+# aka, even if it also appears in title.akas.
+BUILD_SEARCH_SOURCE = f"""
+WITH titles AS (
     SELECT tconst, norm, CAST(MIN(is_aka) AS BIT) AS is_aka
-    FROM raw WHERE norm <> N''
+    FROM {SEARCH_NORM}
     GROUP BY tconst, norm
 )
 SELECT t.tconst, t.is_aka, {_TYPE_CODE_SQL} AS type_code,

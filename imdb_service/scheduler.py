@@ -12,6 +12,8 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
 
+from imdb_service.config import get_settings
+
 
 _scheduler: AsyncIOScheduler | None = None
 
@@ -21,8 +23,16 @@ def _run_ingest_in_executor() -> None:
     Run ingest as a child process (python -m imdb_service.ingest) and wait for it.
     The TSV transform is CPU-bound Python; in-process it would hold this API worker's
     GIL for minutes. The child takes the same file lock, so only one ingest runs.
+    A child still running after INGEST_TIMEOUT_HOURS is killed: that frees the lock, and
+    SQL Server rolls back its open statement, so a hung run cannot block the next nights.
     """
-    rc = subprocess.run([sys.executable, "-m", "imdb_service.ingest"], check=False).returncode
+    timeout_h = get_settings().INGEST_TIMEOUT_HOURS
+    try:
+        rc = subprocess.run([sys.executable, "-m", "imdb_service.ingest"], check=False,
+                            timeout=timeout_h * 3600).returncode
+    except subprocess.TimeoutExpired:
+        logger.error(f"scheduled ingest still running after {timeout_h:g} h; killed it")
+        return
     if rc != 0:
         logger.error(f"scheduled ingest exited with code {rc}")
 

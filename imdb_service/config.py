@@ -63,10 +63,11 @@ class Settings(BaseSettings):
     CACHE_SEARCH_TTL: int = Field(default=30 * 60, description="Search cache TTL seconds (30m)")
     CACHE_SEARCH_MAX: int = Field(default=20_000, description="Max search cache entries")
 
-    # Ingest lock (multi-worker safety)
-    INGEST_LOCK_STALE_SECONDS: int = Field(
-        default=12 * 3600,
-        description="Lock file older than this may be taken over (stale safeguard; a search rebuild holds it for hours)",
+    # Scheduled ingest watchdog: the ingest lock is an OS file lock (released when its holder
+    # exits), so only a hung ingest can hold it; the scheduler kills one running this long.
+    # Must cover a load (~1 h) plus a weekly search rebuild (~1 h + SEARCH_POPULATE_TIMEOUT_HOURS).
+    INGEST_TIMEOUT_HOURS: float = Field(
+        default=16, gt=0, description="Scheduler kills a nightly ingest still running after this many hours",
     )
     VERSION_POLL_INTERVAL: int = Field(
         default=15,

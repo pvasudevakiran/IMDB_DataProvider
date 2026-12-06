@@ -225,8 +225,10 @@ def run_search_sync(settings, force_rebuild: bool = False) -> None:
 def run_ingest_with_lock(force: bool = False, search_only: bool = False, rebuild_search: bool = False) -> bool:
     """
     Run ingest guarded by cross-process file lock (META_DIR/ingest.lock).
-    Non-blocking: if lock held, log and skip. Stale lock (older than
-    INGEST_LOCK_STALE_SECONDS) may be taken over.
+    Non-blocking: if lock held, log and skip. The lock is an OS lock (flock) on the file,
+    released by the kernel when its holder exits, so it cannot go stale; the lock file itself
+    stays and its age means nothing. (Deleting an "old" lock file to take it over let two
+    workers ingest at once.) A hung ingest is killed by the scheduler (INGEST_TIMEOUT_HOURS).
     On success: tables already swapped live in SQL Server; then write dataset_version.json
     so every worker clears its caches. Returns False if the ingest failed.
     """
@@ -235,36 +237,11 @@ def run_ingest_with_lock(force: bool = False, search_only: bool = False, rebuild
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock = FileLock(lock_path, timeout=0)
     pid = os.getpid()
-    stale_sec = settings.INGEST_LOCK_STALE_SECONDS
-
-    def try_acquire() -> bool:
-        try:
-            lock.acquire()
-            return True
-        except Timeout:
-            return False
-
-    if not try_acquire():
-        # Check stale: lock file (or lock file's sidecar) mtime
-        try:
-            mtime = lock_path.stat().st_mtime
-            if (time.time() - mtime) > stale_sec:
-                logger.warning(
-                    f"ingest lock file older than {stale_sec}s; attempting takeover (PID={pid})"
-                )
-                try:
-                    lock_path.unlink()
-                except OSError:
-                    pass
-                if not try_acquire():
-                    logger.info(f"ingest skipped due to lock after stale takeover attempt (PID={pid})")
-                    return True
-            else:
-                logger.info(f"ingest skipped due to lock (PID={pid})")
-                return True
-        except OSError:
-            logger.info(f"ingest skipped due to lock (PID={pid})")
-            return True
+    try:
+        lock.acquire()
+    except Timeout:
+        logger.info(f"ingest skipped: another ingest holds the lock (PID={pid})")
+        return True
 
     try:
         logger.info(f"ingest lock acquired by PID={pid}")

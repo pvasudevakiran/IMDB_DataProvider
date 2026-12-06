@@ -26,6 +26,7 @@ from loguru import logger
 
 from imdb_service.schema import (
     AKA_SEQ_START,
+    BUILD_SEARCH_NORM,
     BUILD_SEARCH_SOURCE,
     BUILD_TITLE_DETAILS,
     CREATE_FT_CATALOG,
@@ -36,6 +37,7 @@ from imdb_service.schema import (
     MAX_SEQ,
     RETIRED,
     SEARCH_KEYS_EXHAUSTED,
+    SEARCH_NORM,
     SEARCH_SLOTS,
     SEARCH_SOURCE,
     SEARCH_SOURCE_COUNTS,
@@ -437,9 +439,11 @@ def sync_search(conn: pyodbc.Connection, rebuild_days: int, populate_timeout_hou
     state = search_state(conn)
     rebuild = (force_rebuild or state.active_slot is None
                or (rebuild_days > 0 and state.age_hours is not None and state.age_hours >= rebuild_days * 24))
-    _exec(conn, f"DROP TABLE IF EXISTS {SEARCH_SOURCE}")
+    _drop_search_source(conn)
     try:
+        _timed(conn, "normalized search titles", BUILD_SEARCH_NORM)
         _timed(conn, "built search source", BUILD_SEARCH_SOURCE)
+        _exec(conn, f"DROP TABLE {SEARCH_NORM}")
         _timed(conn, "indexed search source", INDEX_SEARCH_SOURCE)
         if not rebuild:
             try:
@@ -450,7 +454,12 @@ def sync_search(conn: pyodbc.Connection, rebuild_days: int, populate_timeout_hou
                 logger.warning(f"search table ids exhausted in slot {state.active_slot}; rebuilding")
         return _rebuild_search(conn, state.active_slot, populate_timeout_hours)
     finally:
-        _exec(conn, f"DROP TABLE IF EXISTS {SEARCH_SOURCE}")
+        _drop_search_source(conn)
+
+
+def _drop_search_source(conn: pyodbc.Connection) -> None:
+    for table in (SEARCH_NORM, SEARCH_SOURCE):
+        _exec(conn, f"DROP TABLE IF EXISTS {table}")
 
 
 def _sync_slot(conn: pyodbc.Connection, slot: str) -> dict[str, int]:

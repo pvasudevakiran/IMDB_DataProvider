@@ -231,8 +231,9 @@ When running with **multiple Uvicorn workers** (e.g. `--workers 4`), each worker
 
 - **Lock file**: `{META_DIR}/ingest.lock` (e.g. `data/ingest.lock`).
 - **Mechanism**: `filelock` library (cross-process, works across Uvicorn workers in the same container).
-- **Acquisition**: **Non-blocking**. If the lock is held, the job logs *"ingest skipped due to lock (PID=…)"* and returns; it does not wait.
-- **Stale lock**: If the lock file is older than `INGEST_LOCK_STALE_SECONDS` (default 6 hours), the process may attempt a takeover (remove stale file and acquire). If the lock is still held or takeover fails, it skips with a clear log. This avoids silent deadlock if a previous worker crashed without releasing.
+- **Acquisition**: **Non-blocking**. If the lock is held, the job logs *"ingest skipped: another ingest holds the lock (PID=…)"* and returns; it does not wait.
+- **No stale locks**: it is an OS lock (`flock`) on the file, which the kernel releases when the holding process exits or crashes, so the lock file staying behind (with an old timestamp) is normal. Never delete it to "take over": that lets a second ingest start next to the first.
+- **Hung ingest**: the scheduler kills a nightly ingest still running after `INGEST_TIMEOUT_HOURS` (default 16); SQL Server rolls back its open statement and the lock is free for the next night.
 
 Only the worker that acquires the lock runs the full ingest; others skip. All workers continue to serve API requests.
 
