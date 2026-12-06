@@ -213,6 +213,7 @@ _SLOT_CHECK_INTERVAL_SEC = 60.0
 _slot_state: tuple[str | None, float] = (None, -_SLOT_CHECK_INTERVAL_SEC)
 
 MAX_QUERY_TOKENS = 16
+LEADING_ARTICLES = ("the", "a", "an")
 _MAX_CANDIDATES = 2000
 _DROP_APOSTROPHES = {ord(c): None for c in APOSTROPHES}
 
@@ -247,6 +248,11 @@ def search_tokens(text: str) -> list[str]:
     return tokens
 
 
+def _prefix_phrase(words: list[str]) -> str:
+    """NEAR operands for words in order, the last one a prefix: "dark", "kni*"."""
+    return ", ".join([*(f'"{w}"' for w in words[:-1]), f'"{words[-1]}*"'])
+
+
 def _tier_queries(tokens: list[str], year: int | None) -> list[tuple[int, str]]:
     """
     Full-text conditions per match tier (see schema.py for the indexed text):
@@ -254,18 +260,31 @@ def _tier_queries(tokens: list[str], year: int | None) -> list[tuple[int, str]]:
       2 title starts with   NEAR(("xqbdark", "dark", "kni*"), 0, TRUE)   (one word: "xqbdar*")
       1 phrase anywhere     NEAR(("dark", "kni*"), 0, TRUE)               (two or more words)
       0 all words           "dark*" AND "kni*"
+    A leading article is ignored on both sides: tiers 3 and 2 also accept the title with
+    "the", "a" or "an" in front ("dark knight" is an exact match for "The Dark Knight", and
+    "the dark knight" for "Dark Knight"), and tiers 1-0 leave a typed article out.
     Only the last word is a prefix in tiers 1-2. In tier 0 every word is, except one-letter
     words when longer ones exist (as prefixes they expand to a large share of the index).
     """
     ws = tokens[:MAX_QUERY_TOKENS]
-    first, last = ws[0], ws[-1]
-    tiers = [(3, '"' + " ".join([DOC_BEGIN + first, *ws, DOC_END + last]) + '"')]
-    if len(ws) == 1:
-        tiers.append((2, f'"{DOC_BEGIN}{first}*"'))
-    else:
-        phrase = ", ".join([*(f'"{w}"' for w in ws[:-1]), f'"{last}*"'])
-        tiers.append((2, f'NEAR(("{DOC_BEGIN}{first}", {phrase}), 0, TRUE)'))
-        tiers.append((1, f"NEAR(({phrase}), 0, TRUE)"))
+    if len(ws) > 1 and ws[0] in LEADING_ARTICLES:
+        ws = ws[1:]
+    titles = [ws]
+    if ws[0] not in LEADING_ARTICLES:  # a query that is only "the" gets no "The The" variants
+        titles += [[article, *ws] for article in LEADING_ARTICLES]
+
+    def exact(t: list[str]) -> str:
+        return '"' + " ".join([DOC_BEGIN + t[0], *t, DOC_END + t[-1]]) + '"'
+
+    def starts_with(t: list[str]) -> str:
+        if len(t) == 1:
+            return f'"{DOC_BEGIN}{t[0]}*"'
+        return f'NEAR(("{DOC_BEGIN}{t[0]}", {_prefix_phrase(t)}), 0, TRUE)'
+
+    tiers = [(3, " OR ".join(map(exact, titles))),
+             (2, " OR ".join(map(starts_with, titles)))]
+    if len(ws) > 1:
+        tiers.append((1, f"NEAR(({_prefix_phrase(ws)}), 0, TRUE)"))
     longer = [w for w in ws if len(w) > 1] or ws
     tiers.append((0, " AND ".join(f'"{w}*"' for w in longer)))
     if year is not None:
@@ -284,7 +303,8 @@ def search(
     """
     Search titles; optional year/type filter; optional akas.
     Rank: exact title (3) > title starts with the query (2) > title contains the query as a
-    phrase (1) > title contains all query words (0); a match only through an alternate title
+    phrase (1) > title contains all query words (0), where a leading "The"/"A"/"An" on either
+    side does not count ("dark knight" is exact for "The Dark Knight"); a match only through an alternate title
     (include_akas) ranks below a primary/original-title match of the same tier. Then numVotes,
     averageRating, startYear (desc).
 
