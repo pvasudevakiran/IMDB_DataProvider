@@ -41,6 +41,7 @@ from imdb_service.schema import (
     SEARCH_SLOTS,
     SEARCH_SOURCE,
     SEARCH_SOURCE_COUNTS,
+    normalize_title,
     SEARCH_STATE_DDL,
     SEARCH_STATE_TABLE,
     SOURCE_TABLES,
@@ -103,6 +104,10 @@ def _converter(col: Col) -> Callable[[str], str]:
                 return ""
         return to_float
     max_len = col.max_len
+    if col.norm_of:
+        if max_len:
+            return lambda v: "" if v == NULL else _fit(normalize_title(v), max_len)
+        return lambda v: "" if v == NULL else normalize_title(v)
     if col.lower_of:
         if max_len:
             return lambda v: "" if v == NULL else _fit(v.lower(), max_len)
@@ -115,7 +120,7 @@ def _converter(col: Col) -> Callable[[str], str]:
 def _row_converter(spec: SourceTable) -> Callable[[list[str]], list[str]]:
     ops: list[tuple[int, Callable[[str], str]]] = []
     for col in spec.columns:
-        src = spec.header.index(col.lower_of or col.name)
+        src = spec.header.index(col.norm_of or col.lower_of or col.name)
         conv = _converter(col)
         if col.kind in ("int", "float"):
             # numeric converters never see IMDb's \N: map it to empty first

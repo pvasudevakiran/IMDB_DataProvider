@@ -10,7 +10,6 @@ the column row by row.
 import queue
 import threading
 import time
-import unicodedata
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -20,7 +19,6 @@ from loguru import logger
 from imdb_service.config import get_settings
 from imdb_service.schema import (
     AKA_KEY_START,
-    APOSTROPHES,
     DOC_BEGIN,
     DOC_END,
     DOC_YEAR,
@@ -29,6 +27,7 @@ from imdb_service.schema import (
     SEARCH_STATE_TABLE,
     TITLE_TYPE_CODES,
     TYPE_SLOTS,
+    normalize_title,
     search_table,
 )
 
@@ -215,7 +214,6 @@ _slot_state: tuple[str | None, float] = (None, -_SLOT_CHECK_INTERVAL_SEC)
 MAX_QUERY_TOKENS = 16
 LEADING_ARTICLES = ("the", "a", "an")
 _MAX_CANDIDATES = 2000
-_DROP_APOSTROPHES = {ord(c): None for c in APOSTROPHES}
 
 
 def _active_search_slot(conn: pyodbc.Connection, refresh: bool = False) -> str | None:
@@ -231,21 +229,11 @@ def _active_search_slot(conn: pyodbc.Connection, refresh: bool = False) -> str |
 
 def search_tokens(text: str) -> list[str]:
     """
-    Lower-cased words of text, split exactly as schema.py normalizes the indexed titles:
+    Lower-cased words of text, normalized exactly like the indexed titles (schema.normalize_title):
     apostrophes dropped ("schindler's" -> "schindlers"), anything that is not a letter,
     combining mark or digit separates words.
     """
-    tokens: list[str] = []
-    word: list[str] = []
-    for ch in text.lower().translate(_DROP_APOSTROPHES):
-        if unicodedata.category(ch)[0] in "LMN":
-            word.append(ch)
-        elif word:
-            tokens.append("".join(word))
-            word = []
-    if word:
-        tokens.append("".join(word))
-    return tokens
+    return normalize_title(text).split()
 
 
 def _prefix_phrase(words: list[str]) -> str:

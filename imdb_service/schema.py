@@ -19,6 +19,8 @@ Ingest syncs the active slot incrementally after each load and rebuilds into the
 every SEARCH_REBUILD_DAYS (see the full-text section below).
 """
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 
 STAGE = "stage"
@@ -38,6 +40,7 @@ class Col:
     max_len: int | None = None  # str: column length in UTF-16 units (values are trimmed to fit)
     max_int: int | None = None  # int: values above this become NULL
     lower_of: str | None = None  # derived column: lower-cased copy of this source column
+    norm_of: str | None = None   # derived column: normalize_title() of this source column (search)
 
 
 @dataclass(frozen=True)
@@ -69,6 +72,8 @@ TITLE_BASICS = SourceTable(
         Col("genres", "VARCHAR(256) NULL", max_len=256),
         Col("primaryTitle_lc", f"NVARCHAR(1000) COLLATE {SEARCH_COLLATION} NULL", max_len=1000, lower_of="primaryTitle"),
         Col("originalTitle_lc", f"NVARCHAR(1000) COLLATE {SEARCH_COLLATION} NULL", max_len=1000, lower_of="originalTitle"),
+        Col("primaryTitle_norm", f"NVARCHAR(1000) COLLATE {SEARCH_COLLATION} NULL", max_len=1000, norm_of="primaryTitle"),
+        Col("originalTitle_norm", f"NVARCHAR(1000) COLLATE {SEARCH_COLLATION} NULL", max_len=1000, norm_of="originalTitle"),
     ),
 )
 
@@ -148,6 +153,7 @@ TITLE_AKAS = SourceTable(
         Col("attributes", "NVARCHAR(400) NULL", max_len=400),
         Col("isOriginalTitle", "BIT NOT NULL", kind="bit"),
         Col("title_lc", f"NVARCHAR(2000) COLLATE {SEARCH_COLLATION} NULL", max_len=2000, lower_of="title"),
+        Col("title_norm", f"NVARCHAR(2000) COLLATE {SEARCH_COLLATION} NULL", max_len=2000, norm_of="title"),
     ),
     optional=True,
 )
@@ -199,7 +205,8 @@ LIVE_TABLES: tuple[LiveTable, ...] = (
 # title_details = title.basics LEFT JOIN title.ratings (built in stage, basics/ratings then dropped)
 BUILD_TITLE_DETAILS = f"""
 SELECT b.tconst, b.titleType, b.primaryTitle, b.originalTitle, b.isAdult, b.startYear, b.endYear,
-       b.runtimeMinutes, b.genres, r.averageRating, r.numVotes, b.primaryTitle_lc, b.originalTitle_lc
+       b.runtimeMinutes, b.genres, r.averageRating, r.numVotes, b.primaryTitle_lc, b.originalTitle_lc,
+       b.primaryTitle_norm, b.originalTitle_norm
 INTO {STAGE}.title_details
 FROM {STAGE}.title_basics b
 LEFT JOIN {STAGE}.title_ratings r ON r.tconst = b.tconst
@@ -286,21 +293,37 @@ DOC_END = "xqe"
 DOC_YEAR = "xqy"
 
 # Apostrophes are dropped (schindler's -> schindlers), any other run of characters that are
-# not letters, marks or digits becomes one space. db.search_tokens() does the same to queries.
+# not letters, marks or digits becomes one space. Done in Python by normalize_title(), both
+# for the indexed titles (ingest transform -> *_norm columns) and for queries
+# (db.search_tokens): never with SQL Server's REGEXP_REPLACE, which on Express under memory
+# pressure (right after a nightly load) slowed to ~240 rows/s and hung the sync for hours.
 APOSTROPHES = "'’ʼ`´"
-_APOSTROPHE_RE = "[''\\x{2019}\\x{02BC}`\\x{00B4}]"
-_NON_WORD_RE = "[^\\p{L}\\p{M}\\p{N}]+"
+_DROP_APOSTROPHES = {ord(c): None for c in APOSTROPHES}
+_ASCII_NON_WORD = re.compile(r"[^a-z0-9]+")
+
+
+def normalize_title(text: str) -> str:
+    """Lower-cased words of text joined by single spaces ("Schindler's List!" -> "schindlers list")."""
+    s = text.lower().translate(_DROP_APOSTROPHES)
+    if s.isascii():
+        return _ASCII_NON_WORD.sub(" ", s).strip()
+    out: list[str] = []
+    gap = False
+    for ch in s:
+        if unicodedata.category(ch)[0] in "LMN":
+            if gap and out:
+                out.append(" ")
+            gap = False
+            out.append(ch)
+        else:
+            gap = True
+    return "".join(out)
 
 
 def search_table(slot: str) -> str:
     if slot not in SEARCH_SLOTS:
         raise ValueError(f"unknown search slot {slot!r}")
     return f"title_search_{slot}"
-
-
-def _normalize_title_sql(expr: str) -> str:
-    return (f"CAST(LTRIM(RTRIM(REGEXP_REPLACE(REGEXP_REPLACE({expr}, N'{_APOSTROPHE_RE}', N''), "
-            f"N'{_NON_WORD_RE}', N' '))) AS NVARCHAR(2000)) COLLATE {SEARCH_COLLATION}")
 
 
 _TYPE_CODE_SQL = ("CASE LOWER(d.titleType) "
@@ -328,25 +351,22 @@ SEARCH_NORM = f"{STAGE}.title_search_norm"
 SEARCH_SOURCE = f"{STAGE}.title_search_src"
 
 # Step 1: every normalized title (primary, original if different, alternate), as a plain heap.
-# Kept apart from step 2 on purpose: with the regex and the big GROUP BY sort in one
-# statement, SQL Server Express once ran it for 41 h (per-row work slowed ~1000x by memory
-# allocation under the sort's grant) where the same statement had taken 15 min; split, the
-# two steps take ~7 and ~8 min.
+# The *_norm columns are computed by normalize_title() in the ingest transform (an empty
+# result loads as NULL), so no per-row string work happens in SQL Server.
 BUILD_SEARCH_NORM = f"""
 SELECT tconst, norm, is_aka
 INTO {SEARCH_NORM}
 FROM (
-    SELECT tconst, {_normalize_title_sql('primaryTitle_lc')} AS norm, CAST(0 AS TINYINT) AS is_aka
-    FROM {LIVE}.title_details WHERE primaryTitle_lc IS NOT NULL
+    SELECT tconst, primaryTitle_norm AS norm, CAST(0 AS TINYINT) AS is_aka
+    FROM {LIVE}.title_details WHERE primaryTitle_norm IS NOT NULL
     UNION ALL
-    SELECT tconst, {_normalize_title_sql('originalTitle_lc')}, CAST(0 AS TINYINT)
+    SELECT tconst, originalTitle_norm, CAST(0 AS TINYINT)
     FROM {LIVE}.title_details
-    WHERE originalTitle_lc IS NOT NULL AND (primaryTitle_lc IS NULL OR originalTitle_lc <> primaryTitle_lc)
+    WHERE originalTitle_norm IS NOT NULL AND (primaryTitle_norm IS NULL OR originalTitle_norm <> primaryTitle_norm)
     UNION ALL
-    SELECT titleId, {_normalize_title_sql('title_lc')}, CAST(1 AS TINYINT)
-    FROM {LIVE}.title_akas WHERE title_lc IS NOT NULL
+    SELECT titleId, title_norm, CAST(1 AS TINYINT)
+    FROM {LIVE}.title_akas WHERE title_norm IS NOT NULL
 ) raw
-WHERE norm <> N''
 """
 
 # Step 2: every distinct (tconst, normalized title) of a title in title_details, with its

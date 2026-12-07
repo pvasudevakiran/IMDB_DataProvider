@@ -144,12 +144,12 @@ docker compose logs -f imdb-api
 
 | Table / view | Source | Key / indexes |
 |--------------|--------|---------------|
-| `dbo.title_details` | `title.basics` + `title.ratings` (+ `primaryTitle_lc`, `originalTitle_lc`) | PK `tconst`; `IX_title_details_search (titleType, startYear) INCLUDE (lower-cased titles, numVotes)` |
+| `dbo.title_details` | `title.basics` + `title.ratings` (+ lower-cased `*_lc` and search-normalized `*_norm` titles) | PK `tconst`; `IX_title_details_search (titleType, startYear) INCLUDE (lower-cased titles, numVotes)` |
 | `dbo.title_principals` | `title.principals` | PK `(tconst, ordering)` |
 | `dbo.title_crew` | `title.crew` | PK `tconst` |
 | `dbo.title_episode` | `title.episode` | PK `tconst`; `IX_title_episode_parent (parentTconst, seasonNumber, episodeNumber)` |
 | `dbo.name_basics` | `name.basics` | PK `nconst` |
-| `dbo.title_akas` | `title.akas` (+ `title_lc`) | PK `(titleId, ordering)` |
+| `dbo.title_akas` | `title.akas` (+ `title_lc`, `title_norm`) | PK `(titleId, ordering)` |
 | `dbo.title_search_a`, `dbo.title_search_b` | distinct normalized titles per `tconst` (primary, original, alternate) | PK `id` = full-text key encoding rank, type and aka flag; `UX_title_search_<slot> (tconst, doc_hash)`; **full-text index** on `doc` (catalog `imdb_ft`, neutral language, no stoplist, accent-insensitive, change tracking AUTO). Two slots: one active, the other used for rebuilds. Not swapped through `stage` |
 | `dbo.search_state` | which search slot is active, when it was built, rebuild in progress | single row |
 | `dbo.title_basics`, `dbo.title_ratings` | views over `title_details` | raw IMDb shapes |
@@ -355,6 +355,7 @@ Dockerfile         # python:3.12-slim-bookworm + msodbcsql18 + mssql-tools18
   - the indexed text marks where a title starts and ends and carries the year: *The Dark Knight* (2008) is indexed as `xqbthe the dark knight xqeknight xqy2008`, so "exact title" and "starts with" are phrase queries and `year=` is one more word.
 
   The API then reads only those ~30 candidate rows and sorts them exactly by today's votes. Cold queries take tens of milliseconds for the full-text part plus a few disk reads.
+- Titles are normalized for search (lower-cased, apostrophes dropped, other punctuation -> space) in Python during the ingest transform, into the `*_norm` columns, by the same function that normalizes queries. Not with SQL Server's `REGEXP_REPLACE`: on Express, right after a nightly load (instance at its memory cap), it slowed to ~240 rows/s and hung the search sync for hours.
 - The ranking order is fixed when the table is built, so it is rebuilt weekly into the second slot (`SEARCH_REBUILD_DAYS`); titles added in between get keys after the existing ones of their range.
 - Fallback: until a search table exists, or for a query with no letters or digits, search uses a substring scan on lower-cased **binary-collation** columns (`*_lc`, `IX_title_details_search`).
 - ID parameters are cast to `VARCHAR` in every query, so lookups by `tconst`/`nconst` are index seeks (pyodbc sends strings as `NVARCHAR`, which would otherwise force a scan).
