@@ -275,6 +275,8 @@ This uses the same file lock: if another process (or the scheduler) holds the lo
 
 ## Example API calls (curl)
 
+The full API reference (every endpoint and parameter, response fields, ranking, status codes, caching) is the Postman collection [postman/IMDb_Data_Provider.postman_collection.json](postman/IMDb_Data_Provider.postman_collection.json): import it into Postman and set `baseUrl`. The running service also serves generated OpenAPI docs at `/docs`, `/redoc` and `/openapi.json`.
+
 **Health**
 
 ```bash

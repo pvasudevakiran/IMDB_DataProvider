@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "IMDb Data Provider API",
-    "description": "Local FastAPI over IMDb datasets. Base URL: http://localhost:11100 (or your server IP).",
+    "description": "Read-only HTTP API over the public IMDb datasets (https://developer.imdb.com/non-commercial-datasets/), stored in SQL Server and refreshed nightly.\n\n## Base URL\nSet the `baseUrl` collection variable. The container listens on port **11100** (`http://<host>:11100`); a local `uvicorn` dev run uses port 8000.\n\nAll endpoints are `GET`, need no authentication, and return JSON.\n\n## Identifiers\n- `tconst`: title id, e.g. `tt1375666` (Inception). Movies, series, episodes and every other title type share this id space.\n- `nconst`: person id, e.g. `nm0000138` (Leonardo DiCaprio).\n\n## Endpoints\n| Endpoint | Purpose |\n|---|---|\n| `GET /health` | Service, database and search-index status |\n| `GET /search` | Find titles by name |\n| `GET /title/{tconst}` | Title details (optionally the first 50 episodes of a series) |\n| `GET /title/{tconst}/credits` | Cast and crew of a title |\n| `GET /person/{nconst}` | Person details and their best-known titles |\n| `GET /series/{tconst}/episodes` | Paged episode list of a TV series |\n| `GET /docs`, `/redoc`, `/openapi.json` | Generated OpenAPI docs and schema |\n\n## Status codes\n- `200`: success. A list endpoint with no matches returns an empty list, not 404.\n- `404`: `/title/{tconst}` or `/person/{nconst}` id not found. Body: `{\"detail\": \"Title not found\"}`.\n- `422`: invalid parameter (wrong type, out of range, or an empty value such as `year=`). Leave optional parameters out rather than sending them empty.\n- `503`: database unreachable or no data loaded yet. Body: `{\"detail\": \"Database unavailable.\"}` or `{\"detail\": \"No data loaded. Run ingest first.\"}`.\n\n## Data freshness and caching\n- The data is reloaded every night from 22:00 IST (about 1 to 1.5 hours). The API keeps serving the previous data until the new data is swapped in at once. The search index catches up about 30 minutes after that, so a title added that night can be fetched by id before `/search` finds it.\n- Responses for title, person and search are cached in memory (6 h, 6 h and 30 min). The caches are cleared whenever a new dataset version goes live, so a cached response is never older than the current data.\n- `dataset_version` in `/health` changes on each reload; clients that cache responses themselves can use it as a cache key.\n\n## Conventions\n- Field names follow the IMDb datasets (camelCase), e.g. `primaryTitle`, `startYear`, `averageRating`, `numVotes`.\n- Missing values are `null`; list fields are `[]` when empty.\n- `titleType` values come from IMDb: `movie`, `tvSeries`, `tvEpisode`, `tvMiniSeries`, `tvMovie`, `short`, `video`, `tvSpecial`, `videoGame`, `tvShort`, `tvPilot`.\n- `averageRating` and `numVotes` are `null` for titles with no ratings.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -10,107 +10,266 @@
   "item": [
     {
       "name": "Health",
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/health",
-        "description": "Check API and data availability."
-      }
-    },
-    {
-      "name": "Search (movies)",
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": {
-          "raw": "{{baseUrl}}/search?q=inception&type=movie&limit=10",
-          "host": ["{{baseUrl}}"],
-          "path": ["search"],
-          "query": [
-            { "key": "q", "value": "inception", "description": "Search term (required)" },
-            { "key": "year", "value": "", "description": "Filter by year (optional)" },
-            { "key": "type", "value": "movie", "description": "movie | tvseries | tvepisode | any" },
-            { "key": "limit", "value": "10", "description": "Max results (1-100)" },
-            { "key": "include_akas", "value": "false", "description": "Also search alternate titles" }
-          ]
-        },
-        "description": "Search titles by name."
-      }
-    },
-    {
-      "name": "Search (TV series)",
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/search?q=breaking+bad&type=tvseries&limit=5"
-      }
-    },
-    {
-      "name": "Get title by ID",
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": {
-          "raw": "{{baseUrl}}/title/tt1375666?include_episodes=false",
-          "host": ["{{baseUrl}}"],
-          "path": ["title", "tt1375666"],
-          "query": [
-            { "key": "include_episodes", "value": "false", "description": "If true and tvseries, include seasons/episodes" }
-          ]
-        },
-        "description": "tconst example: tt1375666 (Inception)"
-      }
-    },
-    {
-      "name": "Get title with episodes (TV series)",
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/title/tt0903747?include_episodes=true"
-      }
-    },
-    {
-      "name": "Get credits",
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": {
-          "raw": "{{baseUrl}}/title/tt1375666/credits?category=&limit=50",
-          "host": ["{{baseUrl}}"],
-          "path": ["title", "tt1375666", "credits"],
-          "query": [
-            { "key": "category", "value": "", "description": "Filter: actor, actress, director, writer, etc." },
-            { "key": "limit", "value": "50" }
-          ]
+      "item": [
+        {
+          "name": "Health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            },
+            "description": "Service status. Always returns 200 while the API process is up, even when the database is down, so check the fields.\n\n**Response**\n```json\n{\n  \"status\": \"ok\",\n  \"database\": \"ok\",              // ok | unavailable\n  \"data_loaded\": true,            // false until the first ingest finishes; data endpoints then return 503\n  \"search_index\": \"ready\",        // ready | building | missing | unknown\n  \"search_rebuilding\": false,     // true while a weekly rebuild runs; the current index keeps serving\n  \"dataset_version\": \"286\"        // changes on every nightly reload; null if no data\n}\n```\n`search_index` other than `ready` means `/search` falls back to a slower substring scan; results are still correct."
+          }
         }
-      }
+      ]
     },
     {
-      "name": "Get person",
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/person/nm0000138",
-        "description": "nconst example: nm0000138 (Leonardo DiCaprio)"
-      }
-    },
-    {
-      "name": "Get series episodes",
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": {
-          "raw": "{{baseUrl}}/series/tt0903747/episodes?season=&limit=100&offset=0",
-          "host": ["{{baseUrl}}"],
-          "path": ["series", "tt0903747", "episodes"],
-          "query": [
-            { "key": "season", "value": "", "description": "Filter by season number" },
-            { "key": "limit", "value": "100" },
-            { "key": "offset", "value": "0" }
-          ]
+      "name": "Search",
+      "description": "`GET /search` finds titles by name.\n\n**Query parameters**\n| Name | Type | Default | Notes |\n|---|---|---|---|\n| `q` | string | required | At least 1 character. Whitespace only returns no results. |\n| `type` | `movie` \\| `tvseries` \\| `tvepisode` \\| `any` | `any` | Exact `titleType` match. `tvseries` does not include `tvMiniSeries`; other types (`tvMovie`, `short`, ...) are only returned with `any`. |\n| `year` | integer | none | Exact match on `startYear` (for a series: the year it started). |\n| `limit` | integer 1-100 | 20 | Maximum results. |\n| `include_akas` | boolean | false | Also match alternate and foreign-language titles (e.g. `la liste de schindler`). |\n\n**Matching**\n- Word based, case-, accent- and punctuation-insensitive: `amelie` finds *Amélie*, `schindlers list` finds *Schindler's List*.\n- Each word matches a word of the title or the start of one, in any order: `dark kni` and `knight dark` both find *The Dark Knight*. Matches with the words in the typed order rank higher (see Ranking).\n- One-letter words only help ranking when the query also has longer words; they are not required to match.\n\n**Ranking** (first rule that differs decides):\n1. Match strength: exact title > title starts with the query > title contains the query as a phrase > title contains all the words. A leading *The*, *A* or *An* is ignored on both sides, so `dark knight` is an exact match for *The Dark Knight*.\n2. A match on the primary or original title beats a match only through an alternate title.\n3. More votes (`numVotes`), then higher `averageRating`, then newer `startYear`.\n\n**Response**\n```json\n{\n  \"results\": [\n    {\n      \"tconst\": \"tt0468569\",\n      \"titleType\": \"movie\",\n      \"primaryTitle\": \"The Dark Knight\",\n      \"startYear\": 2008,\n      \"genres\": [\"Action\", \"Crime\", \"Drama\"],\n      \"averageRating\": 9.1,\n      \"numVotes\": 3000000\n    }\n  ],\n  \"total\": 1                       // number of results returned (not the total number of matches)\n}\n```\nUse `GET /title/{tconst}` for full details of a result.",
+      "item": [
+        {
+          "name": "Search movies",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/search?q=inception&type=movie&limit=10",
+              "host": ["{{baseUrl}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "inception", "description": "Search text (required)" },
+                { "key": "type", "value": "movie", "description": "movie | tvseries | tvepisode | any (default any)" },
+                { "key": "limit", "value": "10", "description": "1-100 (default 20)" },
+                { "key": "year", "value": "2010", "description": "Exact startYear (optional)", "disabled": true },
+                { "key": "include_akas", "value": "true", "description": "Also match alternate titles (default false)", "disabled": true }
+              ]
+            },
+            "description": "Movies whose title matches `inception`. Enable `year` or `include_akas` to try those filters."
+          }
         },
-        "description": "tconst = TV series ID (e.g. tt0903747 = Breaking Bad)"
-      }
+        {
+          "name": "Search TV series",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/search?q=breaking+bad&type=tvseries&limit=5",
+              "host": ["{{baseUrl}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "breaking+bad" },
+                { "key": "type", "value": "tvseries" },
+                { "key": "limit", "value": "5" }
+              ]
+            },
+            "description": "TV series (`titleType` = `tvSeries`) matching `breaking bad`. Use the `tconst` of a result with `/series/{tconst}/episodes`."
+          }
+        },
+        {
+          "name": "Search by title and year",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/search?q=dune&year=2021&type=movie&limit=5",
+              "host": ["{{baseUrl}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "dune" },
+                { "key": "year", "value": "2021" },
+                { "key": "type", "value": "movie" },
+                { "key": "limit", "value": "5" }
+              ]
+            },
+            "description": "Narrow an ambiguous title (here *Dune*, filmed several times) to one release year."
+          }
+        },
+        {
+          "name": "Search prefix (type-ahead)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/search?q=dark+kni&limit=10",
+              "host": ["{{baseUrl}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "dark+kni" },
+                { "key": "limit", "value": "10" }
+              ]
+            },
+            "description": "The last word is matched as a prefix, so partial input works for autocomplete. `type` is left out, so all title types are searched."
+          }
+        },
+        {
+          "name": "Search including alternate titles",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/search?q=la+liste+de+schindler&include_akas=true&limit=5",
+              "host": ["{{baseUrl}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "la+liste+de+schindler" },
+                { "key": "include_akas", "value": "true" },
+                { "key": "limit", "value": "5" }
+              ]
+            },
+            "description": "Finds *Schindler's List* by its French title. Results always show the `primaryTitle`, not the alternate title that matched."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Titles",
+      "item": [
+        {
+          "name": "Get title",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/title/tt1375666",
+              "host": ["{{baseUrl}}"],
+              "path": ["title", "tt1375666"],
+              "query": [
+                { "key": "include_episodes", "value": "true", "description": "For a tvSeries: add seasons_count and the first 50 episodes (default false)", "disabled": true }
+              ]
+            },
+            "description": "`GET /title/{tconst}`: details of any title (movie, series, episode, ...). 404 if the id does not exist.\n\n**Query parameters**\n| Name | Type | Default | Notes |\n|---|---|---|---|\n| `include_episodes` | boolean | false | Only for `titleType` = `tvSeries` (not `tvMiniSeries`); ignored for other types. |\n\n**Response**\n```json\n{\n  \"tconst\": \"tt1375666\",\n  \"titleType\": \"movie\",\n  \"primaryTitle\": \"Inception\",\n  \"originalTitle\": \"Inception\",\n  \"isAdult\": false,\n  \"startYear\": 2010,\n  \"endYear\": null,                // series only\n  \"runtimeMinutes\": 148,\n  \"genres\": [\"Action\", \"Adventure\", \"Sci-Fi\"],\n  \"averageRating\": 8.8,\n  \"numVotes\": 2700000,\n  \"directors\": [\"nm0634240\"],     // nconst ids; resolve with /person/{nconst} or use /title/{tconst}/credits for names\n  \"writers\": [\"nm0634240\"],\n  \"seasons_count\": null,          // set only with include_episodes=true on a tvSeries\n  \"episodes\": []                  // same; see \"Get title with episodes\"\n}\n```"
+          }
+        },
+        {
+          "name": "Get title with episodes (TV series)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/title/tt0903747?include_episodes=true",
+              "host": ["{{baseUrl}}"],
+              "path": ["title", "tt0903747"],
+              "query": [
+                { "key": "include_episodes", "value": "true" }
+              ]
+            },
+            "description": "Breaking Bad with `seasons_count` and its first 50 episodes, ordered by season then episode (episodes without a season number last). Each episode has only:\n```json\n{ \"tconst\": \"tt0959621\", \"seasonNumber\": 1, \"episodeNumber\": 1, \"primaryTitle\": \"Pilot\" }\n```\nFor every episode, or more fields per episode, use `GET /series/{tconst}/episodes`."
+          }
+        },
+        {
+          "name": "Get credits",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/title/tt1375666/credits?limit=50",
+              "host": ["{{baseUrl}}"],
+              "path": ["title", "tt1375666", "credits"],
+              "query": [
+                { "key": "limit", "value": "50", "description": "1-500 (default 50)" },
+                { "key": "category", "value": "actor", "description": "Exact category, e.g. actor, actress, self, director, writer, producer, composer, cinematographer, editor, production_designer, casting_director, archive_footage", "disabled": true }
+              ]
+            },
+            "description": "`GET /title/{tconst}/credits`: principal cast and crew, in IMDb billing order (`ordering`). IMDb's principals data lists the main credits (typically about 10 to 50 per title), not the full cast list. An unknown `tconst` returns 200 with an empty `cast_crew`.\n\n**Query parameters**\n| Name | Type | Default | Notes |\n|---|---|---|---|\n| `category` | string | none | Exact match, e.g. `actor`, `actress`, `director`, `writer`, `producer`, `composer`. |\n| `limit` | integer 1-500 | 50 | Maximum credits. |\n\n**Response**\n```json\n{\n  \"tconst\": \"tt1375666\",\n  \"cast_crew\": [\n    {\n      \"ordering\": 1,\n      \"nconst\": \"nm0000138\",\n      \"primaryName\": \"Leonardo DiCaprio\",\n      \"category\": \"actor\",\n      \"job\": null,                  // e.g. \"screenplay\" for writers, \"producer\" for producers\n      \"characters\": [\"Cobb\"]        // acting roles only; [] otherwise\n    }\n  ]\n}\n```"
+          }
+        },
+        {
+          "name": "Get credits (directors only)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/title/tt1375666/credits?category=director",
+              "host": ["{{baseUrl}}"],
+              "path": ["title", "tt1375666", "credits"],
+              "query": [
+                { "key": "category", "value": "director" }
+              ]
+            },
+            "description": "Credits filtered to one category. Actors and actresses are separate categories (`actor`, `actress`); call once for each to get the whole cast."
+          }
+        }
+      ]
+    },
+    {
+      "name": "People",
+      "item": [
+        {
+          "name": "Get person",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/person/nm0000138",
+              "host": ["{{baseUrl}}"],
+              "path": ["person", "nm0000138"]
+            },
+            "description": "`GET /person/{nconst}`: a person and the titles IMDb lists them as best known for (up to 4), with basic title details. 404 if the id does not exist. There is no search by person name.\n\n**Response**\n```json\n{\n  \"nconst\": \"nm0000138\",\n  \"primaryName\": \"Leonardo DiCaprio\",\n  \"birthYear\": 1974,\n  \"deathYear\": null,\n  \"primaryProfession\": [\"actor\", \"producer\", \"writer\"],\n  \"knownForTitles\": [\n    {\n      \"tconst\": \"tt1375666\",\n      \"primaryTitle\": \"Inception\",\n      \"titleType\": \"movie\",\n      \"startYear\": 2010,\n      \"averageRating\": 8.8,\n      \"numVotes\": 2700000\n    }\n  ]\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Series",
+      "item": [
+        {
+          "name": "Get series episodes",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/series/tt0903747/episodes?limit=100&offset=0",
+              "host": ["{{baseUrl}}"],
+              "path": ["series", "tt0903747", "episodes"],
+              "query": [
+                { "key": "limit", "value": "100", "description": "1-500 (default 100)" },
+                { "key": "offset", "value": "0", "description": "Episodes to skip, for paging (default 0)" },
+                { "key": "season", "value": "1", "description": "Only this season (optional)", "disabled": true }
+              ]
+            },
+            "description": "`GET /series/{tconst}/episodes`: episodes of a series (`tvSeries` or `tvMiniSeries`), ordered by season then episode number; episodes without a season number come last. An unknown `tconst`, or a title that is not a series, returns 200 with `series_title` null and no episodes.\n\n**Query parameters**\n| Name | Type | Default | Notes |\n|---|---|---|---|\n| `season` | integer | none | Only this season. |\n| `limit` | integer 1-500 | 100 | Page size. |\n| `offset` | integer >= 0 | 0 | Episodes to skip. Page until `offset` >= `total`. |\n\n**Response**\n```json\n{\n  \"tconst\": \"tt0903747\",\n  \"series_title\": \"Breaking Bad\",\n  \"episodes\": [\n    {\n      \"tconst\": \"tt0959621\",\n      \"seasonNumber\": 1,\n      \"episodeNumber\": 1,\n      \"primaryTitle\": \"Pilot\",\n      \"startYear\": 2008,\n      \"runtimeMinutes\": 58\n    }\n  ],\n  \"total\": 62                      // all matching episodes (for the season, if given), not just this page\n}\n```\nEpisode ratings and credits: use the episode's `tconst` with `/title/{tconst}` and `/title/{tconst}/credits`."
+          }
+        },
+        {
+          "name": "Get series episodes (one season)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/series/tt0903747/episodes?season=1&limit=20&offset=0",
+              "host": ["{{baseUrl}}"],
+              "path": ["series", "tt0903747", "episodes"],
+              "query": [
+                { "key": "season", "value": "1" },
+                { "key": "limit", "value": "20" },
+                { "key": "offset", "value": "0" }
+              ]
+            },
+            "description": "Season 1 of Breaking Bad. `total` is the number of episodes in that season."
+          }
+        }
+      ]
+    },
+    {
+      "name": "API docs",
+      "item": [
+        {
+          "name": "OpenAPI schema",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/openapi.json",
+              "host": ["{{baseUrl}}"],
+              "path": ["openapi.json"]
+            },
+            "description": "Machine-readable OpenAPI 3 schema generated from the code, for client generators. Interactive docs: open `{{baseUrl}}/docs` (Swagger UI) or `{{baseUrl}}/redoc` in a browser."
+          }
+        }
+      ]
     }
   ]
 }
