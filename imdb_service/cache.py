@@ -70,18 +70,19 @@ def _redis_key(kind: str, *parts: Any) -> str:
     return f"{prefix}{_version_prefix()}:{kind}:{':'.join(str(p) for p in parts)}"
 
 
-def cache_title_lookup(tconst: str, loader: Callable[[], T | None]) -> T | None:
-    """Get title by tconst; use cache with version prefix."""
-    key = f"{_version_prefix()}:title:{tconst}"
+def _cached_lookup(kind: str, ident: str, cache: TTLCache, ttl: int,
+                   loader: Callable[[], T | None]) -> T | None:
+    """Lookup by id through Redis (if configured) and an in-process cache, both keyed by
+    dataset version. Misses (None) are not cached."""
+    key = f"{_version_prefix()}:{kind}:{ident}"
     r = _redis()
     if r:
         try:
-            raw = r.get(_redis_key("title", tconst))
+            raw = r.get(_redis_key(kind, ident))
             if raw is not None:
                 return json.loads(raw)
         except Exception:
             pass
-    cache = _get_title_cache()
     if key in cache:
         return cache[key]
     val = loader()
@@ -89,43 +90,25 @@ def cache_title_lookup(tconst: str, loader: Callable[[], T | None]) -> T | None:
         cache[key] = val
         if r:
             try:
-                r.setex(
-                    _redis_key("title", tconst),
-                    get_settings().CACHE_TITLE_TTL,
-                    json.dumps(val, default=str),
-                )
+                r.setex(_redis_key(kind, ident), ttl, json.dumps(val, default=str))
             except Exception:
                 pass
     return val
+
+
+def cache_title_lookup(tconst: str, loader: Callable[[], T | None]) -> T | None:
+    """Get title by tconst; use cache with version prefix."""
+    return _cached_lookup("title", tconst, _get_title_cache(), get_settings().CACHE_TITLE_TTL, loader)
+
+
+def cache_title_details_lookup(tconst: str, loader: Callable[[], T | None]) -> T | None:
+    """Full title details by tconst; shares the title cache (and its size and TTL)."""
+    return _cached_lookup("title_details", tconst, _get_title_cache(), get_settings().CACHE_TITLE_TTL, loader)
 
 
 def cache_person_lookup(nconst: str, loader: Callable[[], T | None]) -> T | None:
     """Get person by nconst; use cache with version prefix."""
-    key = f"{_version_prefix()}:person:{nconst}"
-    r = _redis()
-    if r:
-        try:
-            raw = r.get(_redis_key("person", nconst))
-            if raw is not None:
-                return json.loads(raw)
-        except Exception:
-            pass
-    cache = _get_person_cache()
-    if key in cache:
-        return cache[key]
-    val = loader()
-    if val is not None:
-        cache[key] = val
-        if r:
-            try:
-                r.setex(
-                    _redis_key("person", nconst),
-                    get_settings().CACHE_PERSON_TTL,
-                    json.dumps(val, default=str),
-                )
-            except Exception:
-                pass
-    return val
+    return _cached_lookup("person", nconst, _get_person_cache(), get_settings().CACHE_PERSON_TTL, loader)
 
 
 def cache_search(

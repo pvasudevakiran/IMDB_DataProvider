@@ -55,6 +55,54 @@ class CreditsResponse(BaseModel):
     cast_crew: list[CreditItem]
 
 
+# --- Full title details ---
+class PersonRef(BaseModel):
+    nconst: str
+    primaryName: str | None = None
+
+
+class AkaItem(BaseModel):
+    title: str | None = None
+    region: str | None = None
+    language: str | None = None
+    types: list[str] = Field(default_factory=list)
+    attributes: list[str] = Field(default_factory=list)
+    isOriginalTitle: bool = False
+
+
+class SeriesRef(BaseModel):
+    tconst: str
+    primaryTitle: str | None = None
+    seasonNumber: int | None = None
+    episodeNumber: int | None = None
+
+
+class SeasonSummary(BaseModel):
+    seasonNumber: int | None = None
+    episode_count: int
+
+
+class TitleDetailsResponse(BaseModel):
+    tconst: str
+    titleType: str
+    primaryTitle: str
+    originalTitle: str | None = None
+    isAdult: bool = False
+    startYear: int | None = None
+    endYear: int | None = None
+    runtimeMinutes: int | None = None
+    genres: list[str] = Field(default_factory=list)
+    averageRating: float | None = None
+    numVotes: int | None = None
+    directors: list[PersonRef] = Field(default_factory=list)
+    writers: list[PersonRef] = Field(default_factory=list)
+    cast_crew: list[CreditItem] = Field(default_factory=list)
+    akas: list[AkaItem] = Field(default_factory=list)
+    series: SeriesRef | None = None          # tvEpisode only
+    seasons: list[SeasonSummary] = Field(default_factory=list)   # tvSeries / tvMiniSeries only
+    episodes_count: int | None = None        # tvSeries / tvMiniSeries only
+
+
 # --- Person ---
 class KnownForTitle(BaseModel):
     tconst: str

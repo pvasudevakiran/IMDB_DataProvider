@@ -30,6 +30,11 @@ from imdb_service.schema import (
     normalize_title,
     search_table,
 )
+from imdb_service.utils import parse_characters, parse_list_str
+
+# IMDb separates the values of the akas "types" and "attributes" arrays with \x02.
+AKA_ARRAY_SEP = "\x02"
+SERIES_TYPES = ("tvseries", "tvminiseries")
 
 ID = "CAST(? AS VARCHAR(16))"
 CODE = "CAST(? AS VARCHAR(64))"
@@ -533,6 +538,78 @@ def get_person(conn: pyodbc.Connection, nconst: str) -> dict[str, Any] | None:
         tconsts,
     ))
     return r
+
+
+def get_title_details(conn: pyodbc.Connection, tconst: str) -> dict[str, Any] | None:
+    """
+    Everything the datasets hold about one title, shaped like TitleDetailsResponse:
+    basics + ratings, directors and writers with names, all principals, alternate titles,
+    and for an episode its series, for a series its seasons. Plain JSON-able values, so the
+    result can be cached as is.
+    """
+    t = get_title(conn, tconst)
+    if not t:
+        return None
+    t["isAdult"] = bool(t.get("isAdult"))
+    t["genres"] = parse_list_str(t.get("genres"))
+
+    directors = list(dict.fromkeys(parse_list_str(t.get("directors"))))
+    writers = list(dict.fromkeys(parse_list_str(t.get("writers"))))
+    names: dict[str, str] = {}
+    if directors or writers:
+        names = dict(conn.execute(
+            "SELECT nconst, primaryName FROM dbo.name_basics "
+            "WHERE nconst IN (SELECT CAST(value AS VARCHAR(16)) FROM STRING_SPLIT(?, ','))",
+            [",".join(directors + writers)],
+        ).fetchall())
+    t["directors"] = [{"nconst": n, "primaryName": names.get(n)} for n in directors]
+    t["writers"] = [{"nconst": n, "primaryName": names.get(n)} for n in writers]
+
+    t["cast_crew"] = [
+        {**r, "characters": parse_characters(r.get("characters"))}
+        for r in _rows(conn.execute(
+            f"""
+            SELECT p.ordering, p.nconst, n.primaryName, p.category, p.job, p.characters
+            FROM dbo.title_principals p
+            JOIN dbo.name_basics n ON p.nconst = n.nconst
+            WHERE p.tconst = {ID}
+            ORDER BY p.ordering
+            """,
+            [tconst],
+        ))
+    ]
+
+    t["akas"] = [
+        {
+            "title": r["title"],
+            "region": r["region"],
+            "language": r["language"],
+            "types": parse_list_str(r["types"], AKA_ARRAY_SEP),
+            "attributes": parse_list_str(r["attributes"], AKA_ARRAY_SEP),
+            "isOriginalTitle": bool(r["isOriginalTitle"]),
+        }
+        for r in _rows(conn.execute(
+            f"SELECT title, region, language, types, attributes, isOriginalTitle "
+            f"FROM dbo.title_akas WHERE titleId = {ID} ORDER BY ordering",
+            [tconst],
+        ))
+    ]
+
+    title_type = str(t.get("titleType") or "").lower()
+    t["series"] = None
+    if title_type == "tvepisode":
+        t["series"] = _one(conn.execute(
+            f"""
+            SELECT e.parentTconst AS tconst, d.primaryTitle, e.seasonNumber, e.episodeNumber
+            FROM dbo.title_episode e
+            LEFT JOIN dbo.title_details d ON d.tconst = e.parentTconst
+            WHERE e.tconst = {ID}
+            """,
+            [tconst],
+        ))
+    t["seasons"] = get_season_summary(conn, tconst) if title_type in SERIES_TYPES else []
+    t["episodes_count"] = sum(s["episode_count"] for s in t["seasons"]) if t["seasons"] else None
+    return t
 
 
 def get_season_summary(conn: pyodbc.Connection, tconst: str) -> list[dict[str, Any]]:

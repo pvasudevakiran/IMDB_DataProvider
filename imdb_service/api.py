@@ -14,6 +14,7 @@ from imdb_service.cache import (
     invalidate_caches,
     cache_person_lookup,
     cache_search,
+    cache_title_details_lookup,
     cache_title_lookup,
 )
 from imdb_service.config import get_settings
@@ -29,6 +30,7 @@ from imdb_service.db import (
     get_person,
     get_season_summary,
     get_title,
+    get_title_details,
     search as db_search,
 )
 from imdb_service.models import (
@@ -40,6 +42,7 @@ from imdb_service.models import (
     PersonResponse,
     SearchResponse,
     SearchResultItem,
+    TitleDetailsResponse,
     TitleResponse,
 )
 from imdb_service.scheduler import start_scheduler, stop_scheduler
@@ -187,6 +190,23 @@ def get_title_by_id(
         ]
 
     return out
+
+
+@app.get("/title/{tconst}/details", response_model=TitleDetailsResponse)
+def get_title_full_details(tconst: str):
+    """
+    Everything known about one title in a single call: basics, rating, directors and writers
+    with names, all principal cast and crew, alternate titles, and the series (for an episode)
+    or season summary (for a series). Plots are not part of the IMDb datasets.
+    """
+    def loader():
+        with _db() as conn:
+            return get_title_details(conn, tconst)
+
+    row = cache_title_details_lookup(tconst, loader)
+    if not row:
+        raise HTTPException(status_code=404, detail="Title not found")
+    return TitleDetailsResponse(**row)
 
 
 @app.get("/title/{tconst}/credits", response_model=CreditsResponse)

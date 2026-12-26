@@ -297,6 +297,12 @@ curl -s "http://localhost:8000/title/tt1375666"
 curl -s "http://localhost:8000/title/tt0903747?include_episodes=true"
 ```
 
+**Full title details** (basics, rating, named directors/writers, cast and crew, alternate titles, series/season info; works for any title type)
+
+```bash
+curl -s "http://localhost:8000/title/tt1375666/details"
+```
+
 **Credits**
 
 ```bash
